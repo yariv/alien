@@ -748,8 +748,8 @@
       (ret (sys mmap 0 sz 3 34 -1 0)))
 
     ;; Main-thread heap setup for _start (before the stack limit is set and before any allocation or interning): seeds
-    ;; rt_hash_seed from getrandom (with non-zero deterministic fallback), maps the 16384-bucket symbol table, whose
-    ;; address rt_sym_buckets holds (demand-zero pages, so it costs no file size), then maps the nursery of sz bytes
+    ;; rt_hash_seed from getrandom (with non-zero deterministic fallback), maps the 16384-bucket symbol table plus its
+    ;; young-symbol bitmap page (demand-zero, its address in rt_sym_buckets), then maps the nursery of sz bytes
     ;; and, for a large init program, starts its background prefault (rt_w1s_prefault_init).
     (routine "rt_w1s_init_heap" ((sz i64)) -> (i64)
       (attrs noguard)
@@ -758,7 +758,7 @@
         (let ((got i64 (sys getrandom (ptr->i64 sbuf) 8 0)))
           (store i64 (i64->ptr (sym-addr "rt_hash_seed")) 0
             (if (== got 8) (load i64 sbuf 0) -7046029254386353131))))
-      (let ((tab i64 (sys mmap 0 131072 3 34 -1 0)))
+      (let ((tab i64 (sys mmap 0 135168 3 34 -1 0)))
         (if (<= tab 0)
           (ret tab))
         (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 tab)
@@ -2373,9 +2373,9 @@
           (let ((dirty i64 (tc-load weak-sym-dirty)))
             (if (or (!= (and dirty 1) 0) (and (!= is_maj 0) (!= (and dirty 2) 0)))
               (let* ((bkts i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0))
-                     (bend i64 (+ bkts 131072))
+                     (bend i64 (if (!= is_maj 0) (+ bkts 131072) bkts))
                      (bp i64 bkts)
-                     (any_surv i64 0))
+                     (any_surv i64 (call "rt_w2p_sym_sweep_table" ns nsz os osz is_maj)))
                 (while (u< bp bend)
                   (let ((scur i64 (load i64 (i64->ptr bp) 0)))
                     (if (!= scur 0)
@@ -2623,8 +2623,8 @@
                     (sys-void munmap alt_s (- alt_e alt_s)))
                   (tc-store old-alt-start 0)
                   (tc-store old-alt-end 0)))
-              ;; Drop any with-arena region growth: the grown part was just promoted.
-              (set! ne (call "rt_w1s_nursery_soft_end" ns ne))
+              ;; Drop with-arena region growth (just promoted) or grow a soft main nursery (rt_w1s_nursery_next_end).
+              (set! ne (call "rt_w1s_nursery_next_end" ns ne (- new_ob scan_s)))
               (tc-store nursery-end ne)
               (hp-set ns)
               (hl-set ne)
@@ -3296,10 +3296,10 @@
     ;; Zero-copy const freeze for rt_freeze_const_globals: while nothing has been collected yet on the main thread, every
     ;; object built so far (quoted constants, interned symbols, CLI lists) lies in [nursery-start, hp) at the base of the
     ;; with-arena reservation. Retire that prefix from the young space instead of deep-copying the constant graph into
-    ;; perm: the nursery restarts at the next page above hp with the same size, still inside the reservation (whose
-    ;; recorded base moves with it, so a later nursery swap never unmaps the prefix). The prefix then lies outside every
-    ;; heap, so no collector scans or moves it, exactly like perm, and the FBIP floor check never reuses its objects in
-    ;; place. ALLOC_BYTES keeps counting the prefix. Returns 1 when applied, 0 (nothing changed) otherwise.
+    ;; perm: the nursery restarts at the next page above hp, same size, with a soft young end (rt_w1s_nursery_soft0)
+    ;; inside the reservation (whose recorded base moves with it, so a later nursery swap never unmaps the prefix). The
+    ;; prefix lies outside every heap, so no collector scans or moves it (like perm), and the FBIP floor check never
+    ;; reuses its objects in place. ALLOC_BYTES keeps counting the prefix. Returns 1 when applied, else 0 (no change).
     (routine "rt_w1s_promote_init_prefix" () -> (i64)
       (attrs noguard)
       (let* ((ns i64 (tc-load nursery-start))
@@ -3324,11 +3324,11 @@
         (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) (- cur ns)))
         (store-rel i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0 nb)
         (tc-store nursery-start nb)
-        (tc-store nursery-end (+ nb nsz))
+        (tc-store nursery-end (+ nb (call "rt_w1s_nursery_soft0" nsz)))
         (hp-set nb)
-        (hl-set (+ nb nsz))
+        (hl-set (tc-load nursery-end))
         ;; No symbol is left inside a heap range, which is what the copying path proves before clearing this flag.
-        (tc-store weak-sym-dirty 0)
+        (call-void "rt_w2p_sym_young_clear")
         (ret 1)))
 
     ;; Freeze the constant globals once at startup so they can be shared across threads and are never scanned again:
@@ -3455,7 +3455,7 @@
                           (set! sc snxt))))))
                 (set! bp (+ bp 8)))
               (if (== has_heap_sym 0)
-                (tc-store weak-sym-dirty 0)))))
+                (call-void "rt_w2p_sym_young_clear")))))
         (store i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 1)))
 
     (routine "rt_sigaction_ign_pipe" () -> ()
@@ -7043,10 +7043,10 @@
 
     ;; Init-time nursery prefault, from rt_w1s_init_heap before any allocation: when the init program is large
     ;; (rt_w1s_init_code_span), a kind-1 helper write-faults the with-arena reservation from 512 KiB past its base
-    ;; (the main thread fills those first pages itself) through the predicted init prefix (1.5 x the span) plus one
-    ;; nursery of sz bytes, capped at the reservation end and at a 64 MiB window (a huge --gc-size nursery is not faulted
-    ;; eagerly), so neither the quoted-constant construction nor the first nursery pass takes those page faults on the
-    ;; main thread. Skipped for an empty window (tiny --gc-size reservations), without the reservation (finite RLIMIT_AS
+    ;; (the main thread fills those first pages itself) through the predicted init prefix (1.5 x the span) plus the soft
+    ;; young space the nursery restarts with (rt_w1s_nursery_soft0), capped at the reservation end and a 64 MiB window,
+    ;; so neither the quoted-constant construction nor the first nursery pass takes those page faults on the main
+    ;; thread. Skipped for an empty window (tiny --gc-size reservations), without the reservation (finite RLIMIT_AS
     ;; or RLIMIT_DATA), for sandbox workers and for ALIEN_NO_PREFAULT=1.
     (routine "rt_w1s_prefault_init" ((base i64) (sz i64)) -> ()
       (attrs noguard)
@@ -7059,7 +7059,7 @@
         (if (!= (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_noprefault") 18) 0)
           (ret))
         (let* ((start i64 (+ base 524288))
-               (end0 i64 (+ base (+ (+ span (shr span 1)) sz)))
+               (end0 i64 (+ base (+ (+ span (shr span 1)) (call "rt_w1s_nursery_soft0" sz))))
                (end1 i64 (if (u< end0 re) end0 re))
                (end i64 (if (u< (+ start 67108864) end1) (+ start 67108864) end1)))
           (if (u>= start end)
@@ -7469,6 +7469,79 @@
                   (ret (fix-word (shl code 3))))))))))
    ))
 
+;;; ============================================================================
+;;; Group 5: Adaptive Main Nursery (Soft Young-Space Limit)
+;;; ============================================================================
+
+;; Returns the adaptive main-nursery routines: once the init prefix retires (rt_w1s_promote_init_prefix) the main
+;; thread allocates in a soft prefix [ns, ns + soft) of its nursery that minor collections grow toward nursery-size
+;; when they find enough survivors or stack roots, so a program that allocates little keeps a small resident set.
+(def xa-air-rt-w1s-nursery-routines ()
+  '(
+    ;; Soft young-space size the main nursery restarts with when the init prefix retires: 1 MiB (its pages stay warm
+    ;; in the cache across collections), or the whole nursery when that is no larger (GC64K and other small heaps).
+    (routine "rt_w1s_nursery_soft0" ((nsz i64)) -> (i64)
+      (attrs noguard)
+      (ret (if (u< nsz 1048576) nsz 1048576)))
+
+    ;; Young-space end after a minor collection of [ns, ne) that promoted surv bytes. A soft main nursery (the base of
+    ;; the with-arena reservation, outside a sandbox, below nursery-size) grows from what the collection cost: work =
+    ;; surv + stack bytes / 8 (a deep stack is rescanned by every collection). work >= 1/6 of the young space jumps to
+    ;; nursery-size (a program building long-lived data, such as a compile, stops paying early collections at once);
+    ;; work >= 1/16 doubles it once the old generation holds at least that much (sustained promotion, not a one-off
+    ;; spike); less keeps it. It never shrinks. Other young spaces keep rt_w1s_nursery_soft_end.
+    (routine "rt_w1s_nursery_next_end" ((ns i64) (ne i64) (surv i64)) -> (i64)
+      (attrs noguard)
+      (let* ((rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0))
+             (nsz i64 (tc-load nursery-size))
+             (cur i64 (- ne ns)))
+        (if (or (== rb 0) (!= ns rb) (== (tc-load sandbox) 2) (u>= cur nsz))
+          (tailcall "rt_w1s_nursery_soft_end" ns ne))
+        (let* ((top i64 (load i64 (i64->ptr (sym-addr "rt_cli_argv")) 0))
+               (fp i64 (fp-get))
+               (work i64 (+ surv (if (u> top fp) (shr (- top fp) 3) 0)))
+               (nxt i64 (if (u>= (* work 6) cur)
+                          nsz
+                          (if (and (u>= (shl work 4) cur) (u>= (tc-load gc-bytes-live) cur)) (shl cur 1) cur))))
+          (if (u> nxt nsz)
+            (set! nxt nsz))
+          (if (u> nxt cur)
+            (call-void "rt_w1s_nursery_grow_pf" (+ ns cur) (+ ns nxt)))
+          (ret (+ ns nxt)))))
+
+    ;; rt_alloc_slow hook after a collection: a request ending at `need` that fits the main nursery but not its soft
+    ;; prefix lifts the soft limit to the whole nursery (a staged replacement nursery would drop the with-arena
+    ;; reservation). Returns 1 when `need` now fits, else 0.
+    (routine "rt_w1s_nursery_lift" ((need i64)) -> (i64)
+      (attrs noguard)
+      (let* ((ns i64 (tc-load nursery-start))
+             (ne i64 (tc-load nursery-end))
+             (full i64 (+ ns (tc-load nursery-size)))
+             (rb i64 (load-acq i64 (i64->ptr (sym-addr "rt_nur_rsv_base")) 0)))
+        (if (or (== rb 0) (!= ns rb) (== (tc-load sandbox) 2) (!= (hl-get) ne)
+                (u>= ne full) (u<= need ne) (u> need full))
+          (ret 0))
+        (call-void "rt_w1s_nursery_grow_pf" ne full)
+        (tc-store nursery-end full)
+        (hl-set full)
+        (ret 1)))
+
+    ;; A soft main nursery just grew to cover [lo, hi): when that adds at least 4 MiB, a kind-1 helper write-faults
+    ;; the new pages (at most a 64 MiB window) while the mutator refills the warm prefix, as the startup prefaults do
+    ;; for the first nursery pass. Skipped for sandbox workers, sandboxes, non-main threads and ALIEN_NO_PREFAULT=1.
+    (routine "rt_w1s_nursery_grow_pf" ((lo i64) (hi i64)) -> ()
+      (attrs noguard)
+      (if (or (u< hi (+ lo 4194304))
+              (!= (load i64 (i64->ptr (sym-addr "rt_opt_sbworker")) 0) 0)
+              (== (tc-load sandbox) 2) (!= (tc-load non-main) 0))
+        (ret))
+      (if (!= (call "rt_w1s_env_flag1" (data "rt_d_w1s_env_noprefault") 18) 0)
+        (ret))
+      (let* ((end i64 (if (u< (+ lo 67108864) hi) (+ lo 67108864) hi))
+             (_pid i64 (call "rt_w1s_helper_spawn" 1 lo end)))
+        (ret)))
+   ))
+
 ;; Public export concatenating all Wave 1 System Alien-S v2 routine groups for AIR runtime assembly.
 (def xa-air-rt-w1s-routines ()
   (append (xa-air-rt-w1s-hof-routines)
@@ -7477,4 +7550,5 @@
           (xa-air-rt-w1s-unix-routines)
           (xa-air-rt-w1s-proc-routines)
           (xa-air-rt-w1s-lisp-io-routines)
-          (xa-air-rt-w1s-cli-routines)))
+          (xa-air-rt-w1s-cli-routines)
+          (xa-air-rt-w1s-nursery-routines)))
