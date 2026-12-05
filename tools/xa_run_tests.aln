@@ -1930,6 +1930,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "asn1")) env-s wd nil)
       (xrt-cmd-job "exp-sketch-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "sketch")) env-s wd nil)
+      (xrt-cmd-job "exp-mime-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "mime")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "tooling-harness-check" ""
