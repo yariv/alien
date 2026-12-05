@@ -1,0 +1,242 @@
+;;; lib/exp/graphql_text.aln -- Primitive text, UTF-8, hex, clipping and saturating arithmetic leaves for exp.graphql.
+
+(module exp.graphql_text
+  (export sat-cap clamp-limit op-word clip clip-at hex-digit hex4-str line-col peek-at name-start? digit? name-char? name-end cont? utf8-size hex-val hex4 scalar? push-utf8 digit-run finite-float? str-member? location? imax imin s+ s* int-sat verr qn count-names dup-report dup-names name-set undef-errs FragInfo last-dir reach-all op-closure)
+  (import result :as res)
+
+  ;; Saturation ceiling of every counter and metric (2^53 - 1, exact in f64 and in JavaScript).
+  (def- sat-cap () -> i64
+    9007199254740991)
+
+  ;; Clamps any value to 0..ceiling without raising: exact integers (BigInts too) saturate, others give 0. Every
+  ;; ceiling is at most 2^53 - 1, so comparing in f64 cannot change the result.
+  (def- (clamp-limit a) ((n a) (ceiling i64)) -> i64
+    (if (and (numberp n) (not (f64p n)))
+      (let ((v (f64 n)))
+        (cond ((f64> v (f64 ceiling)) ceiling) ((f64> v 0.0) (f64->int v)) (t 0)))
+      0))
+
+  ;; Keyword spelling of an operation kind.
+  (def- op-word ((k i64)) -> str
+    (cond ((fx= k 0) "query") ((fx= k 1) "mutation") (t "subscription")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Diagnostics
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clips attacker-controlled text to 64 bytes plus "..." without splitting a UTF-8 sequence.
+  (def- clip ((s str)) -> str
+    (if (fx<= (len s) 64) s (cat (sub s 0 (clip-at s 64)) "...")))
+
+  ;; Backs a cut offset off UTF-8 continuation bytes.
+  (def- clip-at ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx= (fxand (byte s i) 192) 128)) (clip-at s (fx- i 1)) i))
+
+  ;; Uppercase hexadecimal digit of a nibble.
+  (def- hex-digit ((d i64)) -> i64
+    (if (fx< d 10) (fx+ d 48) (fx+ d 55)))
+
+  ;; Four uppercase hex digits of v (0..FFFF).
+  (def- hex4-str ((v i64)) -> str
+    (cat (bytes-byte (hex-digit (fxand (fxshr v 12) 15))) (bytes-byte (hex-digit (fxand (fxshr v 8) 15)))
+      (bytes-byte (hex-digit (fxand (fxshr v 4) 15))) (bytes-byte (hex-digit (fxand v 15)))))
+
+  ;; 1-based line and column (in Unicode scalar values) of byte offset pos; CR, LF and CRLF each end a line.
+  (def- line-col ((s str) (i i64) (pos i64) (line i64) (col i64)) -> (values i64 i64)
+    (if (fx>= i pos)
+      (values line col)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 10) (line-col s (fx+ i 1) pos (fx+ line 1) 1))
+          ((fx= b 13)
+           (line-col s (if (and (fx< (fx+ i 1) pos) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)) pos (fx+ line 1) 1))
+          ((fx= (fxand b 192) 128) (line-col s (fx+ i 1) pos line col))
+          (t (line-col s (fx+ i 1) pos line (fx+ col 1)))))))
+
+  ;; Byte at i, or -1 at or past n.
+  (def- peek-at ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx>= i 0) (fx< i n)) (byte s i) -1))
+
+  ;; NameStart: '_' or an ASCII letter.
+  (def- name-start? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+
+  ;; ASCII decimal digit.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; NameContinue: NameStart or a digit.
+  (def- name-char? ((b i64)) -> bool
+    (or (name-start? b) (digit? b)))
+
+  ;; End offset of the name continuation starting at i.
+  (def- name-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (name-char? (byte s i))) (name-end s (fx+ i 1) n) i))
+
+  ;; True when byte i exists and lies in lo..hi.
+  (def- cont? ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i n) (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
+
+  ;; Length of the well-formed UTF-8 scalar at i (lead byte b >= 0x80), or 0 when malformed, overlong, a
+  ;; surrogate, or above U+10FFFF.
+  (def- utf8-size ((s str) (i i64) (n i64) (b i64)) -> i64
+    (let ((c1 (fx+ i 1)) (c2 (fx+ i 2)) (c3 (fx+ i 3)))
+      (cond
+        ((and (fx>= b 194) (fx<= b 223)) (if (cont? s c1 n 128 191) 2 0))
+        ((fx= b 224) (if (and (cont? s c1 n 160 191) (cont? s c2 n 128 191)) 3 0))
+        ((fx= b 237) (if (and (cont? s c1 n 128 159) (cont? s c2 n 128 191)) 3 0))
+        ((and (fx>= b 225) (fx<= b 239)) (if (and (cont? s c1 n 128 191) (cont? s c2 n 128 191)) 3 0))
+        ((fx= b 240) (if (and (cont? s c1 n 144 191) (cont? s c2 n 128 191) (cont? s c3 n 128 191)) 4 0))
+        ((and (fx>= b 241) (fx<= b 243))
+         (if (and (cont? s c1 n 128 191) (cont? s c2 n 128 191) (cont? s c3 n 128 191)) 4 0))
+        ((fx= b 244) (if (and (cont? s c1 n 128 143) (cont? s c2 n 128 191) (cont? s c3 n 128 191)) 4 0))
+        (t 0))))
+
+  ;; Value of a hex digit byte, or -1.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((digit? b) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Value of four hex digits at i, or -1 when any is missing or not hex.
+  (def- hex4 ((s str) (i i64) (n i64)) -> i64
+    (let ((a (hex-val (peek-at s i n))) (b (hex-val (peek-at s (fx+ i 1) n)))
+          (c (hex-val (peek-at s (fx+ i 2) n))) (d (hex-val (peek-at s (fx+ i 3) n))))
+      (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0)) -1 (fxor (fxshl a 12) (fxor (fxshl b 8) (fxor (fxshl c 4) d))))))
+
+  ;; Unicode scalar value: 0..D7FF or E000..10FFFF.
+  (def- scalar? ((v i64)) -> bool
+    (and (fx>= v 0) (or (fx<= v 55295) (and (fx>= v 57344) (fx<= v 1114111)))))
+
+  ;; Appends scalar cp as UTF-8.
+  (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! out cp))
+      ((fx< cp 2048)
+       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 192 (fxshr cp 6)))))
+         (strbuf-push-byte! o (fxor 128 (fxand cp 63)))))
+      ((fx< cp 65536)
+       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 224 (fxshr cp 12))))
+              ((p !strbuf) (strbuf-push-byte! o (fxor 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! p (fxor 128 (fxand cp 63)))))
+      (t
+       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 240 (fxshr cp 18))))
+              ((p !strbuf) (strbuf-push-byte! o (fxor 128 (fxand (fxshr cp 12) 63))))
+              ((q !strbuf) (strbuf-push-byte! p (fxor 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! q (fxor 128 (fxand cp 63)))))))
+
+  ;; End of a digit run starting at i.
+  (def- digit-run ((s str) (n i64) (i i64)) -> i64
+    (if (digit? (peek-at s i n)) (digit-run s n (fx+ i 1)) i))
+
+  ;; True when decimal text txt rounds to a finite binary64.
+  (def- finite-float? ((txt str)) -> bool
+    (let ((v (f64 txt)) (inf (f64 "inf")))
+      (and (f64< v inf) (f64> v (f64- 0.0 inf)))))
+
+  ;; True when w equals some element of xs.
+  (def- str-member? ((w str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal w (car xs)) t) (t (str-member? w (cdr xs)))))
+
+  ;; True for the 19 October 2021 directive locations.
+  (def- location? ((w str)) -> bool
+    (str-member? w (list "QUERY" "MUTATION" "SUBSCRIPTION" "FIELD" "FRAGMENT_DEFINITION" "FRAGMENT_SPREAD"
+                     "INLINE_FRAGMENT" "VARIABLE_DEFINITION" "SCHEMA" "SCALAR" "OBJECT" "FIELD_DEFINITION"
+                     "ARGUMENT_DEFINITION" "INTERFACE" "UNION" "ENUM" "ENUM_VALUE" "INPUT_OBJECT"
+                     "INPUT_FIELD_DEFINITION")))
+
+  ;; Larger of two integers.
+  (def- imax ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Smaller of two integers.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Saturating addition on 0..2^53-1.
+  (def- s+ ((a i64) (b i64)) -> i64
+    (if (fx> a (fx- (sat-cap) b)) (sat-cap) (fx+ a b)))
+
+  ;; Saturating multiplication on 0..2^53-1.
+  (def- s* ((a i64) (b i64)) -> i64
+    (cond ((or (fx= a 0) (fx= b 0)) 0) ((fx> a (fx/ (sat-cap) b)) (sat-cap)) (t (fx* a b))))
+
+  ;; Decimal digits of raw from i, saturating at 2^53-1.
+  (def- int-sat ((raw str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len raw))
+      acc
+      (let ((d (fx- (byte raw i) 48)))
+        (int-sat raw (fx+ i 1) (if (fx> acc (fx/ (fx- (sat-cap) d) 10)) (sat-cap) (fx+ (fx* acc 10) d))))))
+
+  ;; Formats a validation error tagged with its rule name.
+  (def- verr ((rule str) (msg str)) -> str
+    (cat "graphql: [" rule "] " msg))
+
+  ;; Quotes a clipped name.
+  (def- qn ((name str)) -> str
+    (cat "\"" (clip name) "\""))
+
+  ;; Occurrence counts of names.
+  (def- count-names ((xs (list str)) (m (!map str i64))) -> (!map str i64)
+    (if (null xs) m (let ((k (get-or m (car xs) 0))) (count-names (cdr xs) (put m (car xs) (fx+ k 1))))))
+
+  ;; Reports each name counted more than once, once, in order of first occurrence.
+  (def- dup-report ((xs (list str)) (m (!map str i64)) (rule str) (pre str) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (let ((x (car xs)))
+        (if (fx> (get-or m x 0) 1)
+          (dup-report (cdr xs) (put m x 0) rule pre (cons (verr rule (cat pre (clip x) "\".")) acc))
+          (dup-report (cdr xs) m rule pre acc)))))
+
+  ;; One error per name occurring more than once in xs (graphql-js groupBy semantics).
+  (def- dup-names ((xs (list str)) (rule str) (pre str) (acc (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs))) acc (dup-report xs (count-names xs (make-map)) rule pre acc)))
+
+  ;; Set of names.
+  (def- name-set ((xs (list str)) (m (!map str bool))) -> (map str bool)
+    (if (null xs) m (name-set (cdr xs) (put m (car xs) t))))
+
+  ;; NoUndefinedVariables: one error per usage (in the operation and its fragments) of an undefined variable.
+  (def- undef-errs ((uses (list str)) (defined (map str bool)) (op str) (acc (list str))) -> (list str)
+    (if (null uses)
+      acc
+      (undef-errs (cdr uses) defined op
+        (if (has defined (car uses))
+          acc
+          (cons (verr "NoUndefinedVariables"
+                  (cat "Variable \"$" (clip (car uses)) "\" is not defined" (if (fx= (len op) 0) "." (cat " by operation " (qn op) "."))))
+            acc)))))
+
+  ;; Per fragment name, (variable usages . spread names) of its last definition; computed once per validation.
+  (type FragInfo (map str (pair (list str) (list str))))
+
+  ;; Last element of a non-empty list.
+  (def- (last-dir a) ((ds (list a))) -> a
+    (if (null (cdr ds)) (car ds) (last-dir (cdr ds))))
+
+  ;; Fragment names reachable from the stack of spread names (each name expanded once, last definition wins).
+  (def- reach-all ((stack (list str)) (info FragInfo) (seen (!map str bool))) -> (map str bool)
+    (cond
+      ((null stack) seen)
+      ((has seen (car stack)) (reach-all (cdr stack) info seen))
+      (t (reach-all (match (res/map-get-opt info (car stack)) ((res/Some fi) (append (cdr fi) (cdr stack))) ((res/None) (cdr stack)))
+           info (put seen (car stack) t)))))
+
+  ;; Variable usages of every fragment reachable from the spread stack, each name expanded once per operation;
+  ;; budget is charged one step per fragment, usage and spread and goes negative when exhausted.
+  (def- op-closure ((stack (list str)) (info FragInfo) (seen (!map str bool)) (uses (list str)) (budget i64))
+                    -> (values (list str) i64)
+    (cond
+      ((or (null stack) (fx< budget 0)) (values uses budget))
+      ((has seen (car stack)) (op-closure (cdr stack) info seen uses budget))
+      (t (match (res/map-get-opt info (car stack))
+           ((res/None) (op-closure (cdr stack) info (put seen (car stack) t) uses budget))
+           ((res/Some fi)
+            (let ((fu (car fi)) (sp (cdr fi)))
+              (op-closure (append sp (cdr stack)) info (put seen (car stack) t) (append fu uses)
+                (fx- budget (fx+ 1 (fx+ (len fu) (len sp)))))))))))
+
+)
