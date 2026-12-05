@@ -978,6 +978,69 @@ export interface Player {
 - **Static validation**: Expansion is capture-avoiding and statically rejects cyclic aliases, arity mismatches, and collisions with existing types or builtins.
 - **Modules & interfaces**: Type aliases can be defined in `(module ...)` blocks, listed in `(export ...)`, imported qualified or unqualified (e.g., `(mt/MTable mt/MScore)`), and serialized through `XIF1` interfaces.
 
+### Refinement Type Aliases (`type` with a binder)
+
+A type alias may carry a predicate over a binder, which makes it a **refinement alias**: the alias still compiles
+to its base type, and every binder annotated with it gains the predicate as a contract.
+
+```lisp
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(type Port2 (i64 p (>= p 1) (<= p 65535)))   ; several predicates mean their conjunction
+(type NonNeg (i64 n (>= n 0)))
+(type NonEmptyStr (str s (> (len s) 0)))
+(type PrivPort (Port p (<= p 1023)))         ; chained: conjoins Port's predicate with its own
+```
+
+- **Desugaring**: `(def f ((x Port)) -> Port body)` keeps the base type `i64` on both sides and synthesizes
+  `(requires (and (>= x 1) (<= x 65535)))` for the parameter and `(ensures (and (>= result 1) (<= result 65535)))`
+  for the return, by capture-avoiding substitution of the binder. It runs before type-alias expansion, and so
+  before contract lowering, on `def`, `def-`, `defun`, `defun-local` and `lambda`.
+- **Stacking**: an inline refinement written on a refined alias conjoins both predicates, so
+  `(def f ((x Port (> x 1023))) ...)` requires the port range **and** the extra bound.
+- **Validation**: the base must be a declared non-`any` type (another alias included), the binder must be a plain
+  variable symbol, and a cyclic refined alias is rejected. Predicates are ordinary pure expressions, so an
+  effectful call inside one fails the capability check instead of smuggling an effect into a contract.
+- **Cost**: predicates are contracts, so they are erased unless `--check-contracts` is passed; the alias itself is
+  always zero cost. A `lambda` binder is the one exception: its refinement rides the lambda's always-on parameter
+  type guard, so it is checked in every build.
+- **Modules**: a refined alias may be declared and exported inside a `(module ...)` block and used across
+  separately compiled units.
+
+### Struct and ADT Field Invariants
+
+A `struct` or `data` field may name a refined alias or carry an inline refinement, which turns the field
+predicate into contracts on the generated helpers:
+
+```lisp
+(struct Endpoint (host NonEmptyStr) (port Port))
+(struct Interval (lo i64) (hi (i64 h (>= h 0))))
+(data Bounds (Range (lo NonNeg) (hi NonNeg)) (Empty))
+```
+
+- The constructor (`make-endpoint`, `make-interval`, `Range`) gets a `requires` for every refined field.
+- The functional updater (`endpoint-with-port`, `interval-with-hi`) gets a `requires` for the updated field.
+- The accessor (`endpoint-port`, `interval-hi`) gets an `ensures` on its result, so a forged value is caught at
+  the read.
+
+Under `--check-contracts`, `(make-endpoint "" 80)`, `(make-endpoint "ok" 0)` and
+`(endpoint-with-port ep 70000)` all trap with `Contract violation: requires in <helper>` at `-O1`, `-O2`, GC64K
+and on AArch64.
+
+### Static Struct Encapsulation
+
+`vec-set` and `put` may no longer write into a value whose static type is a declared `struct` or `data` type:
+
+```lisp
+(struct Pt (x i64) (y str))
+(def bump ((p Pt)) -> Pt (vec-set p 1 42))
+;; Type error: vec-set cannot mutate or forge struct/ADT value of type pt; use constructor or pt-with-<field>
+```
+
+Use the constructor or the generated `<T>-with-<field>` updater instead. This seals the forgery hole where a raw
+store produced a tagged value that no constructor could build (a wrong field type, an out-of-range or dynamic
+index, an overwritten tag, or an ADT whose variant is not statically known). Real `vec` and `(vec T)` values are
+unaffected.
+
 ### Immutable Records (`struct`)
 
 `(struct Name (field1 Type1) ...)` defines an immutable typed record, optionally parametric as `(struct (Box a) (val a))` (TypeScript: `export interface Point { readonly x: number; readonly y: number }` and `export interface Box<A> { readonly val: A }`).

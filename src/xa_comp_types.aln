@@ -493,8 +493,9 @@
 
 ;; Infers the result type of `vec-set`/`put` on a struct: preserves `"struct:<name>"` only if the updated
 ;; slot's value matches; an ADT target always widens to `"vec"` (its variant, hence field types, is unknown).
-(def xa-typ-vecset-struct (val args env rem state)
-  (let ((rec (xa-typ-stypes-rec val (nth 2 state))))
+(def xa-typ-vecset-struct (hn val args env rem state)
+  (let* ((rec (xa-typ-stypes-rec val (nth 2 state)))
+         (_seal (if (null rec) t (xa-ref-vecset-seal hn (xa-ref-type-nm val) (nth 0 state)))))
     (cond
       ((null rec) (xa-typ-cont val rem state))
       ((< (car rec) 0) (xa-typ-cont "vec" rem state))
@@ -860,7 +861,7 @@
            (xa-typ-cont 0 rem state)))
         ((equal kind 5)
          (if (xa-typ-is-struct-p val)
-           (xa-typ-vecset-struct val (nth 1 fr) (nth 2 fr) rem state)
+           (xa-typ-vecset-struct "vec-set" val (nth 1 fr) (nth 2 fr) rem state)
            (xa-typ-cont "vec" rem state)))
         ((equal kind 6)
          (cond
@@ -887,7 +888,7 @@
               (equal val "u8-vec"))
             (xa-typ-cont val rem state))
            ((xa-typ-is-struct-p val)
-            (xa-typ-vecset-struct val (nth 1 fr) (nth 2 fr) rem state))
+            (xa-typ-vecset-struct "put" val (nth 1 fr) (nth 2 fr) rem state))
            (t (xa-typ-cont 0 rem state))))
         ((equal kind 8)
          (xa-typ-cont
@@ -6646,6 +6647,7 @@
 (def xa-gtyp-eval-vecset-struct (hn tp name targs idx tidx tval state dyn)
   (let* ((st0 (vec-ref state 3))
          (tm (xa-sb-get-val (cat " ?typmeta:" name) st0))
+         (_seal (if (null tm) t (xa-ref-vecset-seal hn name (vec-ref state 0))))
          (dyn1 (xa-gtyp-chk-arg-pairs hn (list tidx) (list "i64") state dyn))
          (wide (list "g" "vec" (list nil))))
     (if (and (not (null tm)) (null (nth 3 tm))
@@ -12361,15 +12363,6 @@
   (or (null tt)
     (and (null (car tt))
       (xa-typ-st-has-only-ho-p (car (cdr tt))))))
-
-;; Parses a decimal non-negative integer string `s` starting at `idx`, returning the integer value.
-(def xa-parse-uint-str (s idx acc)
-  (if (>= idx (len s))
-    acc
-    (let ((c (- (char-code (sub s idx (+ idx 1))) 48)))
-      (if (and (>= c 0) (<= c 9))
-        (xa-parse-uint-str s (+ idx 1) (+ (* acc 10) c))
-        acc))))
 
 ;; Builds a shadow-proof `__xa_b_*` boolean predicate AST validating non-nullable runtime value `vsym` against `pt`
 ;; (matching `defun` guards on 61-bit fixnum `i64`, `pvec` invariants, plain subtag-104 tuples/boxed structs/ADTs, and raw `f64`/`i64` structs).

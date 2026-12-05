@@ -1911,6 +1911,7 @@
     "xa_comp_mac.aln"
     "xa_comp_traits.aln"
     "xa_comp_types.aln"
+    "xa_comp_refine.aln"
     "xa_comp_o2.aln"
     "xa_comp_caps.aln"
     "xa_comp_mod.aln"

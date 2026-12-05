@@ -3460,7 +3460,7 @@
                     (and (pairp sp)
                          (symbolp (car sp))
                          (pairp (cdr sp))
-                         (null (cdr (cdr sp))))))
+                         (xa-ref-field-tail-ok-p (cdr (cdr sp))))))
          (error (cat pfx (cat ": invalid field specification in " ctx)))
          (let ((fnm (string-downcase (str (if (pairp sp) (car sp) sp)))))
            (if (not (null (xa-sb-has-p fnm seen)))
@@ -3680,7 +3680,7 @@
   (if (null fields)
     (reverse acc)
     (let* ((sp (car fields))
-           (item (if (and (pairp sp) (pairp (cdr sp))) (list (car sp) (nth 1 sp)) (xa-mac-field-name sp))))
+           (item (xa-ref-mk-param sp)))
       (xa-mac-struct-mk-params (cdr fields) (cons item acc)))))
 
 ;; Rebuilds a raw-i64 struct around one replacement so updaters use the constructor's signed-range checks.
@@ -3737,14 +3737,14 @@
            (updsym (sym (cat nstr (cat "-with-" fstr))))
            (hastyp (and (pairp sp) (pairp (cdr sp))))
            (accfn (if hastyp
-                    (xa-mac-gen-defun-pure accsym tpsyms (list (list 'v ptsym)) (nth 1 sp) (list accop 'v idx))
+                    (xa-mac-gen-defun-pure accsym tpsyms (list (list 'v ptsym)) (xa-ref-acc-ret sp) (list accop 'v idx))
                     (list 'defun (xa-mac-gen-hdr accsym tpsyms) (list (list 'v ptsym)) (list accop 'v idx))))
            (upd-body
              (if (eq accop '__xa_raw_i64_ref)
                (cons '__xa_raw_i64_struct (cons (list 'quote tag) (xa-mac-raw-i64-update-fields 1 nf idx nil)))
                (list setop 'v idx 'nv)))
            (updfn (if hastyp
-                    (xa-mac-gen-defun updsym tpsyms (list (list 'v ptsym) (list 'nv (nth 1 sp))) ptsym upd-body)
+                    (xa-mac-gen-defun updsym tpsyms (list (list 'v ptsym) (xa-ref-upd-param sp 'nv)) ptsym upd-body)
                     (list 'defun (xa-mac-gen-hdr updsym tpsyms) (list (list 'v ptsym) 'nv) '-> ptsym upd-body))))
       (xa-mac-struct-field-fns nstr ptsym tpsyms (cdr fields) (+ idx 1) accop setop tag nf (cons updfn (cons accfn acc))))))
 
@@ -3821,7 +3821,7 @@
                   (list vrefop 'x idx)
                   (list '__xa_b_error (cat "ADT accessor tag mismatch: " (cat vname (cat "-" fstr))))))
            (accfn (if hastyp
-                    (xa-mac-gen-defun-pure accsym tpsyms (list (list 'x tsym)) rawt chk)
+                    (xa-mac-gen-defun-pure accsym tpsyms (list (list 'x tsym)) (xa-ref-acc-ret sp) chk)
                     (list 'defun (xa-mac-gen-hdr accsym tpsyms) (list (list 'x tsym)) chk))))
       (xa-mac-data-field-fns vname tsym tpsyms tagk nf (cdr fspecs) (+ idx 1) tpset stbl (cons accfn acc)))))
 
@@ -11935,45 +11935,6 @@
     acc
     (xa-ta-bind-submap (cdr tps) (cdr vals) (xa-avl-put (car tps) (car vals) acc))))
 
-;; Resolves one `!e` token of an alias body against the substitution map, returning the effect argument the
-;; instantiation bound to it, or the token unchanged when the alias does not parameterize it.
-(def xa-ta-sub-eff-tok (x submap)
-  (if (null (symbolp x))
-    x
-    (let ((hit (xa-avl-get (string-downcase (str x)) submap)))
-      (if (null hit) x (cdr hit)))))
-
-;; Substitutes effect arguments into every item of an `(!c1 !e ...)` effect list, splicing a list-valued
-;; argument in place and dropping `!pure` (the empty effect), which may not appear inside an effect list.
-(def xa-ta-sub-eff-list (xs submap acc)
-  (if (null (pairp xs))
-    (reverse acc)
-    (let ((v (xa-ta-sub-eff-tok (car xs) submap)))
-      (cond
-        ((null v) (xa-ta-sub-eff-list (cdr xs) submap acc))
-        ((and (symbolp v) (equal (string-downcase (str v)) "!pure"))
-         (xa-ta-sub-eff-list (cdr xs) submap acc))
-        ((and (pairp v) (xa-proper-list-p v))
-         (xa-ta-sub-eff-list (cdr xs) submap (xa-rev-prepend v acc)))
-        (t (xa-ta-sub-eff-list (cdr xs) submap (cons v acc)))))))
-
-;; Substitutes the instantiated effect arguments into the `eff` slot of a `(fn (A ...) R eff)` inside a type
-;; alias body, so `(type (Handler !e) (fn (i64) i64 !e))` expands to `(fn (i64) i64 !pure)` at `(Handler !pure)`
-;; and to `(fn (i64) i64 !io)` at `(Handler !io)`. Without it the alias leaves an out-of-scope `!e` behind,
-;; which both rejects legitimate parameters and silently casts an effectful callback to a pure one.
-(def xa-ta-sub-eff (eff submap)
-  (if (null submap)
-    eff
-    (let ((r (cond
-               ((symbolp eff) (xa-ta-sub-eff-tok eff submap))
-               ((and (pairp eff) (xa-proper-list-p eff))
-                (let ((l (xa-ta-sub-eff-list eff submap nil)))
-                  (if (null l) '!pure l)))
-               (t eff))))
-      (if (xa-fn-eff-syntax-p r)
-        r
-        (error "Type error: a type alias effect parameter needs an effect argument")))))
-
 ;; Explicit-stack type-alias expander enforcing arity, capture-avoiding substitution (wrapping bare 0-arity
 ;; struct/data names inside alias bodies as `(struct Name)`), cycle detection, and a work bound: `steps0` starts at
 ;; minus the budget and every visited node (plus every alias application) counts one step until it passes 0.
@@ -12464,8 +12425,13 @@
 (def xa-expand-type-aliases-if (forms ifm)
   (xa-expand-type-aliases-lim forms ifm 0))
 
-;; Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds).
+;; Alias expansion under the size/work budgets selected by `nodelim` (> 0 in the Tier-1 sandbox, 0 for trusted builds),
+;; after refinement desugaring has turned every refined alias into a plain alias plus inline refinements.
 (def xa-expand-type-aliases-lim (forms ifm nodelim)
+  (xa-ta-expand-lim-d (xa-ref-desugar forms) ifm nodelim))
+
+;; Desugared worker of `xa-expand-type-aliases-lim`: collects, validates and expands the unit's plain aliases.
+(def xa-ta-expand-lim-d (forms ifm nodelim)
   (if (null (xa-ta-has-alias-p forms ifm))
     forms
     (let* ((sdmap (xa-ta-collect-sd-loop ifm (xa-ta-collect-sd-loop forms nil)))
@@ -12481,7 +12447,11 @@
 
 ;; The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 ;; or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
-(def xa-ta-own-metas (forms ifm)
+(def xa-ta-own-metas (forms0 ifm)
+  (xa-ta-own-metas-d (xa-ref-desugar forms0) ifm))
+
+;; Desugared worker of `xa-ta-own-metas`.
+(def xa-ta-own-metas-d (forms ifm)
   (if (null (xa-ta-has-alias-p forms nil))
     nil
     (let* ((sdmap (xa-ta-collect-sd-loop ifm (xa-ta-collect-sd-loop forms nil)))
@@ -12492,7 +12462,11 @@
 
 ;; `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
 ;; take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
-(def xa-ta-xif-expand-if (forms ifm)
+(def xa-ta-xif-expand-if (forms0 ifm)
+  (xa-ta-xif-expand-d (xa-ref-desugar forms0) ifm))
+
+;; Desugared worker of `xa-ta-xif-expand-if`.
+(def xa-ta-xif-expand-d (forms ifm)
   (if (null (xa-ta-has-alias-p forms ifm))
     (cons forms nil)
     (let* ((sdmap (xa-ta-collect-sd-loop ifm (xa-ta-collect-sd-loop forms nil)))
