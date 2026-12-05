@@ -1,0 +1,79 @@
+;;; tests/exp_cron_scale_test.aln -- Times 100,000 cron-next plus 100,000 rrule-next evaluations (< 100 ms at -O2) and
+;;; checks that impossible-date, huge-interval and 64 MiB input bombs are rejected in < 1 ms each.
+;;; Run with `--strict-types --caps io`.
+
+(import exp.cron :as c)
+(import result :as res)
+
+;; Repeats s 2^k times.
+(def- dbl ((s str) (k i64)) -> str
+  (if (fx= k 0) s (dbl (cat s s) (fx- k 1))))
+
+;; Runs n paired cron-next/rrule-next queries from spread-out instants; returns a checksum or -1 on a wrong answer.
+(def- pair-loop ((e c/CronExpr) (r c/RRule) (t0 i64) (n i64) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (let ((q (fx+ t0 (fx* n 7919))))
+      (match (c/cron-next e q)
+        ((res/Err _) -1)
+        ((res/Ok a)
+         (match (c/rrule-next r q)
+           ((res/Err _) -1)
+           ((res/Ok b) (if (and (fx> a q) (fx> b q)) (pair-loop e r t0 (fx- n 1) (fxxor acc (fxxor a b))) -1))))))))
+
+;; Best wall time in ns over trials runs of 100,000 pairs, or -1 when any answer is wrong.
+(def- best-pairs ((e c/CronExpr) (r c/RRule) (trials i64) (best i64)) -> i64 !io
+  (if (fx= trials 0) best
+    (let* ((t1 (sys-time-ns)) (sum (pair-loop e r 1704067200 100000 0)) (ns (fx- (sys-time-ns) t1)))
+      (if (fx< sum 0) -1 (best-pairs e r (fx- trials 1) (if (fx< ns best) ns best))))))
+
+;; Runs one bomb: returns t when the outcome is the expected rejection or exact answer.
+(def- bomb ((k i64) (big str)) -> bool
+  (case k
+    (0 (match (c/cron-parse "0 0 31 2 *")
+         ((res/Ok e) (and (res/err-p (c/cron-next e 0)) (res/err-p (c/cron-prev e (c/cron-max-time)))))
+         ((res/Err _) nil)))
+    (1 (match (c/cron-parse "0 0 29 2 *")
+         ((res/Ok e) (match (c/cron-next e 3981398400) ((res/Ok v) (fx= v 4233686400)) ((res/Err _) nil)))
+         ((res/Err _) nil)))
+    (2 (match (c/rrule-parse "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30" 0)
+         ((res/Ok r) (res/err-p (c/rrule-next r 0)))
+         ((res/Err _) nil)))
+    (3 (match (c/rrule-parse "FREQ=SECONDLY;INTERVAL=10000;BYMONTH=4;BYMONTHDAY=31;COUNT=100000" 0)
+         ((res/Ok r) (match (c/rrule-take r 10) ((res/Ok xs) (null xs)) ((res/Err _) nil)))
+         ((res/Err _) nil)))
+    (4 (res/err-p (c/rrule-parse "FREQ=DAILY;INTERVAL=100000000000000000000000000000000000000" 0)))
+    (5 (res/err-p (c/cron-parse big)))
+    (6 (res/err-p (c/rrule-parse big 0)))
+    (7 (match (c/cron-parse-6 "* * * 30 2 *")
+         ((res/Ok e) (match (c/cron-take e 0 100000) ((res/Ok xs) (null xs)) ((res/Err _) nil)))
+         ((res/Err _) nil)))
+    (else (match (c/rrule-parse "FREQ=HOURLY;INTERVAL=24;BYHOUR=7" 1704067200)
+            ((res/Ok r) (res/err-p (c/rrule-next r 0)))
+            ((res/Err _) nil)))))
+
+;; Best time in ns over k runs of bomb b, or -1 when its outcome is wrong.
+(def- best-bomb ((b i64) (big str) (k i64) (best i64)) -> i64 !io
+  (if (fx= k 0) best
+    (let* ((t1 (sys-time-ns)) (ok (bomb b big)) (ns (fx- (sys-time-ns) t1)))
+      (if ok (best-bomb b big (fx- k 1) (if (fx< ns best) ns best)) -1))))
+
+;; Collects the best times of bombs b..8.
+(def- bombs ((b i64) (big str) (acc (list i64))) -> (list i64) !io
+  (if (fx> b 8) (reverse acc) (bombs (fx+ b 1) big (cons (best-bomb b big 5 1000000000) acc))))
+
+;; True when every bomb time is in [0, 1 ms).
+(def- all-fast? ((xs (list i64))) -> bool
+  (or (null xs) (and (fx>= (car xs) 0) (fx< (car xs) 1000000) (all-fast? (cdr xs)))))
+
+;; Renders the bomb times.
+(def- show ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (show (cdr xs) (cat acc (if (equal acc "") "" ",") (str (car xs))))))
+
+;; Requires 100,000 cron-next + 100,000 rrule-next in < 100 ms and every bomb in < 1 ms.
+(def main () -> str !io
+  (let* ((e (res/ok-val (c/cron-parse "*/15 9-17 * * MON-FRI")))
+         (r (res/ok-val (c/rrule-parse "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1" 1704067200)))
+         (ns (best-pairs e r 3 1000000000))
+         (bs (bombs 0 (dbl "*" 26) nil))
+         (msg (cat "pairs_100k_ns=" (str ns) " bomb_ns=" (show bs ""))))
+    (if (and (fx> ns 0) (fx< ns 100000000) (all-fast? bs)) (cat "CRON_SCALE_OK " msg) (cat "FAIL: " msg))))
