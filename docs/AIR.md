@@ -691,7 +691,7 @@ A target supplies:
 | syscall / TLS / atomics map | §8, §9.1 |
 | SIMD lowering | `v.*` ops |
 
-- **x86-64 (`src/xa_be_x64.aln`)**: MIR builder, instruction selection (including AVX2/SSE2 SIMD), frames, a streaming peephole, and an emitter that lowers MIR to the x86-64 instruction IR (opcodes `0..176`) that [`src/xa_ir_asm.aln`](../src/xa_ir_asm.aln) encodes directly into ELF64 segments, `XAO7` objects or W^X JIT buffers, with no external assembler or linker. A post-emission checker (`xa-be-x64-check-ir`) validates emitted code when checking is on, and JIT-capable binaries carry an ELF `PT_NOTE` capability marker.
+- **x86-64 (`src/xa_be_x64.aln`)**: MIR builder, instruction selection (including AVX2/SSE2 SIMD), frames, a streaming peephole, and an emitter that lowers MIR to the x86-64 instruction IR (opcodes `0..176`) that [`xa-enc-inst-raw`](../src/xa_ir_asm_enc.aln#L389) encodes directly into ELF64 segments, `XAO7` objects or W^X JIT buffers, with no external assembler or linker. A post-emission checker (`xa-be-x64-check-ir`) validates emitted code when checking is on, and JIT-capable binaries carry an ELF `PT_NOTE` capability marker.
 - **AArch64 (`src/xa_be_a64.aln`)**: ARMv8-A 32-bit encoder, 2-segment ELF64 writer, MIR builder, instruction selection (including 128-bit NEON SIMD), 16-byte-aligned counted frames, fused branches, jump tables, far-branch widening (`adrp`+`add`, inverted `b.cond`+`b`), the standalone program builder, W^X JIT with instruction-cache maintenance, `XAO7` emission and a post-emission checker (`xa-be-a64-check-ir-opts`). Binaries run natively or under `qemu-aarch64`.
 - **XAO linker ([`tools/xa_xao_linker.aln`](../tools/xa_xao_linker.aln))**: arch-tagged `XAO7` objects (with `BTBL` backtrace tables) plus `XSG8`/`XIF1`/`XPL2` caches, typed relocation records for AArch64 split-instruction `ADRP`+`ADD_LO12` and `CALL26`/`JUMP26`/`ABS64`, and range-extension veneers if `.text` exceeds ±128 MiB.
 
@@ -699,7 +699,7 @@ A target supplies:
 
 ## 12. Verification
 
-- **AIR verifier** (`xa-air-verify-mod` in `src/xa_air.aln`; it checks every `--emit-air`/`--emit-air-l` module, sandbox JIT compiles and the runtime self-tests):
+- **AIR verifier** ([`xa-air-verify-mod`](../src/xa_air_verify.aln#L2697); it checks every `--emit-air`/`--emit-air-l` module, sandbox JIT compiles and the runtime self-tests):
   - SSA dominance, block-parameter arity and types, terminators, tail position (none inside catch or arena regions);
   - P1, alloc → init → tag with full GC-safe initialisation and no safepoint between, `wb` for non-young `val` stores, no use after a reuse op or of arena-region values after arena exit;
   - `h.refine` pinned to its check edge; `young` recomputed and compared;
