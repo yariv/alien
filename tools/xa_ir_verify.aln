@@ -5735,7 +5735,7 @@
     (t (xav-amir-str-in-p s (cdr xs)))))
 
 ;; The runtime .data/.bss words outside the data families of xav-amir-rt-data-lbl-p: the globals the JIT symbol table
-;; exports (xa-air-rt-jit-syms-from in src/xa_air_rt.aln), the other `'data` words of src/xa_air_rt_pal.aln and the
+;; exports (xa-air-rt-jit-syms-from in src/xa_air_rt_link.aln), the other `'data` words of src/xa_air_rt_pal.aln and the
 ;; data quads of src/xa_comp_mod.aln.
 (def- xav-amir-rt-data-globals () -> list
   (list "rt_static_roots_start" "rt_static_roots_end" "rt_str_empty" "rt_user_cli_list" "rt_cli_call_args"

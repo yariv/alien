@@ -1,4 +1,4 @@
-;;; xa_air_rt_x64_tmpl_core.aln -- Generated x86-64 template shard for the core runtime (src/xa_air_rt.aln)
+;;; xa_air_rt_x64_tmpl_core.aln -- Generated x86-64 template shard for the core runtime (src/xa_air_rt_core*.aln)
 ;;; Pure vanilla Stage-0 Lisp. One shard per portable runtime source module keeps a change to one module out of the
 ;;; other shards, so parallel branches never collide over the table. The region between the GENERATED markers is
 ;;; written by make templates (tests/run_air_m4b_gen_templates.aln); never edit or merge it by hand (resolve
