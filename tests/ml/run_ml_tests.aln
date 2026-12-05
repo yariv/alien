@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|cli|verify [--cert <path>]|cuda] (default: all)
-;;;   m0..m11  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|cli|verify [--cert <path>]|cuda] (default: all)
+;;;   m0..m12  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K; m12 adds the ML-OPT4
+;;;            AVX-512DQ-free build and FE_INVALID/FE_OVERFLOW trap suite)
 ;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8/M9 suites -> JSON cert)
 ;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
 
@@ -1420,10 +1421,16 @@
             (t23 (if (or all-p (equal section "m11") (equal section "m12"))
                    (run-modes-entry repo-dir alien "m12_gpu_plan_recsys_test" "tests/ml/m12_gpu_plan_recsys_test.aln"
                      nil "xa-cli-main" "M12_GPU_PLAN_RECSYS_PASSED" (ml-modes) t22)
-                   t22)))
+                   t22))
+            ;; -O1 only: this suite's cost is the nine C11 daemon builds it compiles, not the Alien tier.
+            (t24 (if (or all-p (equal section "m11") (equal section "m12"))
+                   (run-modes repo-dir alien "m12_opt4_dq_and_fptrap_r16_test"
+                     "tests/ml/m12_opt4_dq_and_fptrap_r16_test.aln"
+                     nil "M12_OPT4_DQ_FPTRAP_R16_PASSED" (list 'o1) t23)
+                   t23)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t23)
-         t23)))))
+         (run-cli repo-dir alien tmp-dir t24)
+         t24)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
@@ -1459,7 +1466,7 @@
       ((eq kind 'help)
        (progn
          (print (usage-str))
-         (print "  m0..m11   Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
+         (print "  m0..m12   Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
          (print "  m8_llama  Llama-3/Qwen architecture & LoRA suite (--run xa-cli-main across -O1, -O2, GC64K)")
          (print "  verify    Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)")
          (print "  cuda      Live physical NVIDIA GPU silicon certification (--require-gpu)")

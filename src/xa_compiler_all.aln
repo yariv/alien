@@ -183315,13 +183315,36 @@ WE U2 ^ !WE0 xA8w
       (if (and (null (xa-gtyp-rigid-key-p key subst)) (xa-gtyp-has-bot-p (get subst key) subst)) key nil))
     nil))
 
+;; True when type `a` makes a definite effect claim read in EITHER polarity. `xa-gtyp-claim-push-g` already reads a
+;; `'contra` argument negatively and a `'strict` one both ways when it walks INTO a container, so a guard keeping an
+;; unknown out of such a position must read it the same way instead of positively only: the contravariant argument
+;; `(fn ((fn (i64) i64 !pure)) i64 !dyn)` of a `(Sink !e a)` makes no POSITIVE claim, yet a holder of that sink is
+;; promised the pure callback the sink hands its argument, and a forged `any` sink hands over an `!io` one, so a pure
+;; function ran `!io` uncharged. Reading both ways also keeps every positive-claim rejection these guards already made.
+(def xa-gtyp-eff-claim-bipol-p (a subst)
+  (or (xa-gtyp-eff-claim-pol-p (list (cons a t)) subst 0)
+      (xa-gtyp-eff-claim-pol-p (list (cons a nil)) subst 0)))
+
+;; `xa-gtyp-eff-cast-bad-p` for one type-argument position of variance `m`: an invariant (`'strict`) or
+;; contravariant (`'contra`) position reads its argument's claims in both polarities (`xa-gtyp-eff-claim-bipol-p`),
+;; every other position keeps the positive reading. The bottom-slot half is unchanged: a bottom slot claims its
+;; values never exist, which no unknown satisfies whichever way the position is read.
+(def xa-gtyp-eff-cast-bad-at-p (m t2 subst)
+  (and (not (null t2)) (not (equal t2 "__err__"))
+    (or (if (or (eq m 'strict) (eq m 'contra))
+          (xa-gtyp-eff-claim-bipol-p t2 subst)
+          (xa-gtyp-eff-claim-p (list t2) subst 0))
+        (xa-gtyp-bot-pos-loop (xa-gtyp-claim-push-pol (list t2) t nil) subst 0 nil))))
+
 ;; True when any invariant (`'strict`) or contravariant (`'contra`) argument of `("g"/"m" name args)` makes a
-;; definite effect claim, so a branch join or bare `let` annotation must preserve the contract rather than drop it.
+;; definite effect claim in either polarity, so a branch join or bare `let` annotation must preserve the contract
+;; rather than drop it: erasing `(Sink !e HO)` to a bare `Sink` drops the sink's promise about the callback it
+;; passes to `HO` exactly as erasing `(pid (fn (i64) i64 !pure))` to a bare `pid` drops the protocol's.
 (def xa-gtyp-eff-erase-args-bad-p (name mode args idx subst)
   (if (null (pairp args))
     nil
     (let ((m (xa-gtyp-inv-mode-at name mode idx subst)))
-      (if (and (or (eq m 'strict) (eq m 'contra)) (xa-gtyp-eff-claim-p (list (car args)) subst 0))
+      (if (and (or (eq m 'strict) (eq m 'contra)) (xa-gtyp-eff-claim-bipol-p (car args) subst))
         t
         (xa-gtyp-eff-erase-args-bad-p name mode (cdr args) (+ idx 1) subst)))))
 
@@ -183512,7 +183535,19 @@ WE U2 ^ !WE0 xA8w
                  (xa-gtyp-tvar-walk r3 tps tbl vmap (+ n 1))))
               ((xa-str-in hs "pid" "!vec" "!map")
                (xa-gtyp-tvar-walk (xa-gtyp-tvar-push-pol args 'inv rem) tps tbl vmap (+ n 1)))
-              ((xa-str-in hs "vec" "list" "pvec" "map" "pair" "tuple" "?" "or" "values" "future")
+              ;; `pair`, `tuple` and `future` admit exactly one argument type per position and `map` exactly one
+              ;; key type (`xa-gtyp-inv-mode-at`), so a parameter used there is INVARIANT, not covariant: reading
+              ;; it covariantly let `(KeyBox i64)` pass for a `(KeyBox (or i64 str))` and widened a key the map
+              ;; compares exactly. A `map` value stays covariant, so only its key argument is forced.
+              ((xa-str-in hs "pair" "tuple" "future")
+               (xa-gtyp-tvar-walk (xa-gtyp-tvar-push-pol args 'inv rem) tps tbl vmap (+ n 1)))
+              ((equal hs "map")
+               (let* ((r1 (if (pairp args) (cons (cons (car args) 'inv) rem) rem))
+                      (r2 (if (and (pairp args) (pairp (cdr args)))
+                            (cons (cons (car (cdr args)) pol) r1)
+                            r1)))
+                 (xa-gtyp-tvar-walk r2 tps tbl vmap (+ n 1))))
+              ((xa-str-in hs "vec" "list" "pvec" "?" "or" "values")
                (xa-gtyp-tvar-walk (xa-gtyp-tvar-push-pol args pol rem) tps tbl vmap (+ n 1)))
               ((equal hs "struct")
                (xa-gtyp-tvar-walk rem tps tbl vmap (+ n 1)))
@@ -184167,7 +184202,7 @@ WE U2 ^ !WE0 xA8w
            (t2 (xa-gtyp-deref (cdr pr) subst)))
       (cond
         ((eq t1 'xa-gtyp-inv-recheck)
-         (if (xa-gtyp-inv-args-ok-p (nth 0 t2) (nth 1 t2) (nth 2 t2) (nth 3 t2) subst 0)
+         (if (xa-gtyp-inv-args-claim-ok-p (nth 0 t2) (nth 1 t2) (nth 2 t2) (nth 3 t2) subst)
            (xa-gtyp-unify-loop-n rem subst n)
            (cons nil subst)))
         ;; An actual-side bound variable whose binding `(nth 3 t2)` has a bottom slot flowed into `(nth 2 t2)`
@@ -184352,7 +184387,7 @@ WE U2 ^ !WE0 xA8w
            ((and (equal (nth 1 t1) (nth 1 t2))
                  (equal (xa-list-len (nth 2 t1)) (xa-list-len (nth 2 t2))))
             (let ((mode (xa-gtyp-inv-mode (nth 1 t1))))
-              (if (xa-gtyp-inv-args-ok-p (nth 1 t1) mode (nth 2 t1) (nth 2 t2) subst 0)
+              (if (xa-gtyp-inv-args-claim-ok-p (nth 1 t1) mode (nth 2 t1) (nth 2 t2) subst)
                 (if (pairp (xa-nth-safe 3 t2))
                   (xa-gtyp-unify-lit-slots (xa-nth-safe 3 t1) (nth 3 t2) t2
                     (xa-gtyp-push-g-args (nth 1 t1) mode (nth 2 t1) (nth 2 t2) subst 0
@@ -184810,6 +184845,33 @@ WE U2 ^ !WE0 xA8w
                    (t (cons (cons a b) rem)))))
       (xa-gtyp-push-g-args name mode (cdr as) (cdr bs) subst (+ idx 1) rem1))))
 
+;; True when some `'strict` or `'contra` argument position of two same-head generic applications pairs an unknown
+;; actual (gradual `any`, the unifier's `nil`) with a type making a definite effect claim at that position's
+;; polarity. `xa-gtyp-push-g-args` pushes a `'contra` pair reversed and a `'strict` pair both ways, so the plain
+;; unknown-versus-claim guard of `xa-gtyp-unify-loop-n` sees only one reading per pair and let `(Sink !e any)`
+;; unify with `(Sink !e HO)`, forging the promise that position carries. A nominal `("eff" ...)` argument is
+;; exempt for the reason `xa-gtyp-push-g-args` gives: the unifier already enforces exact effect equality there,
+;; and a generated struct constructor types as `(Sink any)` before its effect argument is bound.
+(def xa-gtyp-claim-any-args-bad-p (name mode as bs subst idx)
+  (if (or (null as) (null bs))
+    nil
+    (let* ((m (xa-gtyp-inv-mode-at name mode idx subst))
+           (a (xa-gtyp-deref (car as) subst))
+           (b (xa-gtyp-deref (car bs) subst))
+           (effp (or (and (pairp a) (equal (car a) "eff")) (and (pairp b) (equal (car b) "eff")))))
+      (if (and (or (eq m 'strict) (eq m 'contra))
+               (null effp)
+               (or (and (null a) (xa-gtyp-eff-cast-bad-at-p m b subst))
+                   (and (null b) (xa-gtyp-eff-cast-bad-at-p m a subst))))
+        t
+        (xa-gtyp-claim-any-args-bad-p name mode (cdr as) (cdr bs) subst (+ idx 1))))))
+
+;; Per-position variance check of two same-head generic applications plus the polarity-aware
+;; unknown-versus-claim guard above, as both the direct unification and its deferred re-check apply them.
+(def xa-gtyp-inv-args-claim-ok-p (name mode as bs subst)
+  (and (xa-gtyp-inv-args-ok-p name mode as bs subst 0)
+       (null (xa-gtyp-claim-any-args-bad-p name mode as bs subst 0))))
+
 ;; True when any position of `name` requires a post-unification variance re-check (`'strict` always, because
 ;; `xa-gtyp-inv-eq-loop` skips nested open variables; `'inv`/`'contra` when either top-level argument is open).
 (def xa-gtyp-needs-recheck-p (name mode as bs subst idx)
@@ -184851,8 +184913,8 @@ WE U2 ^ !WE0 xA8w
       (if (and (or (eq m 'strict) (eq m 'contra))
                (null effp)
                (or (null (xa-gtyp-inv-eq-loop (list (cons a b)) subst))
-                   (and (null a) (xa-gtyp-eff-cast-bad-p b subst))
-                   (and (null b) (xa-gtyp-eff-cast-bad-p a subst))))
+                   (and (null a) (xa-gtyp-eff-cast-bad-at-p m b subst))
+                   (and (null b) (xa-gtyp-eff-cast-bad-at-p m a subst))))
         t
         (xa-gtyp-args-split-p name mode (cdr as) (cdr bs) subst (+ idx 1))))))
 
