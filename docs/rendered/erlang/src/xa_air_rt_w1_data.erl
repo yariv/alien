@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 40 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 41 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1d_byte_strs_rev/2, xa_air_rt_w1d_u32s_to_le_rev/2, xa_air_rt_w1d_u32s_to_le/1, xa_air_rt_w1d_u32s_to_u64_le_rev/2, xa_air_rt_w1d_u32s_to_u64_le/1, xa_air_rt_w1d_sha_round_form/3, xa_air_rt_w1d_sha_rounds_loop/5, xa_air_rt_w1d_sha256_block_routine/0, xa_air_rt_w1d_in_list_p/2, xa_air_rt_w1d_lut256_rev/3, xa_air_rt_w1d_splats32_rev/2, xa_air_rt_w1d_hmask_rev/2, xa_air_rt_w1d_rep_rev/3, xa_air_rt_w1d_data/0, xa_air_rt_w1d_helper_routines/0, xa_air_rt_w1d_cmp_bytes_routine/0, xa_air_rt_w1d_eq_bytes_raw_routine/0, xa_air_rt_w1d_with_x64_arm/2, xa_air_rt_w1d_eq_bytes_raw_portable/0, xa_air_rt_w1d_map_routines/0, xa_air_rt_w1d_slice_routines/0, xa_air_rt_w1d_find_byte_raw_routine/0, xa_air_rt_w1d_pvec_routines/0, xa_air_rt_w1d_bytes_routines/0, xa_air_rt_w1d_crypto_routines/0, xa_air_rt_w1d_poly_routines/0, xa_air_rt_w1d_x64_ew_routine/10, xa_air_rt_w1d_x64_subst_off/2, xa_air_rt_w1d_x64_subst_sym/3, xa_air_rt_w1d_x64_subst_sym_list/3, xa_air_rt_w1d_x64_subst_walk/3, xa_air_rt_w1d_x64_ew_routines/0, xa_air_rt_w1d_a64_shared/0, xa_air_rt_w1d_share_x64_arms/3, xa_air_rt_w1d_name_count/3, xa_air_rt_w1d_all_once_p/2, xa_air_rt_w1d_has_arm_p/2, xa_air_rt_w1d_add_a64_arm/1, xa_air_rt_w1d_x64_simd_routines/0, xa_air_rt_w1d_routines/0]).
+-export([xa_air_rt_w1d_byte_strs_rev/2, xa_air_rt_w1d_u32s_to_le_rev/2, xa_air_rt_w1d_u32s_to_le/1, xa_air_rt_w1d_u32s_to_u64_le_rev/2, xa_air_rt_w1d_u32s_to_u64_le/1, xa_air_rt_w1d_sha_round_form/3, xa_air_rt_w1d_sha_rounds_loop/5, xa_air_rt_w1d_sha256_block_routine/0, xa_air_rt_w1d_in_list_p/2, xa_air_rt_w1d_lut256_rev/3, xa_air_rt_w1d_splats32_rev/2, xa_air_rt_w1d_hmask_rev/2, xa_air_rt_w1d_rep_rev/3, xa_air_rt_w1d_data/0, xa_air_rt_w1d_helper_routines/0, xa_air_rt_w1d_cmp_bytes_routine/0, xa_air_rt_w1d_eq_bytes_raw_routine/0, xa_air_rt_w1d_with_x64_arm/2, xa_air_rt_w1d_eq_bytes_raw_portable/0, xa_air_rt_w1d_map_routines/0, xa_air_rt_w1d_slice_routines/0, xa_air_rt_w1d_find_byte_raw_routine/0, xa_air_rt_w1d_pvec_routines/0, xa_air_rt_w1d_bytes_routines/0, xa_air_rt_w1d_crypto_routines/0, xa_air_rt_w1d_poly_routines/0, xa_air_rt_w1d_x64_ew_routine/10, xa_air_rt_w1d_x64_subst_off/2, xa_air_rt_w1d_x64_subst_sym/3, xa_air_rt_w1d_x64_subst_sym_list/3, xa_air_rt_w1d_x64_subst_walk/3, xa_air_rt_w1d_x64_ew_routines/0, xa_air_rt_w1d_a64_shared/0, xa_air_rt_w1d_share_x64_arms/3, xa_air_rt_w1d_name_count/3, xa_air_rt_w1d_all_once_p/2, xa_air_rt_w1d_has_arm_p/2, xa_air_rt_w1d_add_a64_arm/1, xa_air_rt_w1d_x64_simd_routines/0, xa_air_rt_w1d_json_special_routines/0, xa_air_rt_w1d_routines/0]).
 
 %% Builds the raw byte table of 256 pre-allocated 1-byte Alien string heap objects (255..0)
 %% so rt_d_byte_strs serves zero-allocation single-byte strings for byte and slice indexing.
@@ -18089,93 +18089,6 @@ xa_air_rt_w1d_bytes_routines() ->
         ],
         [
             routine,
-            "rt_w1d_json_special",
-            [[sp, ptr], [pos, i64], [lim, i64]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                impl,
-                [
-                    'x86-64',
-                    [
-                        'if',
-                        ['<=', ['+', pos, 16], lim],
-                        [
-                            'let',
-                            [
-                                [bias, [vec, i8, 16], [vbcast, [vec, i8, 16], 96]],
-                                [quote_v, [vec, i8, 16], [vbcast, [vec, i8, 16], 34]],
-                                [slash_v, [vec, i8, 16], [vbcast, [vec, i8, 16], 92]]
-                            ],
-                            [
-                                while,
-                                ['<=', ['+', pos, 16], lim],
-                                [
-                                    'let*',
-                                    [
-                                        [w, [vec, i8, 16], [vload, [vec, i8, 16], sp, pos]],
-                                        [marked, [vec, i8, 16], [vor, w, [vor, [veq, w, quote_v], [veq, w, slash_v]]]],
-                                        [hit, i64, ['or', [vmask, marked], ['xor', [vmask, [vadd, w, bias]], 65535]]]
-                                    ],
-                                    ['if', ['!=', hit, 0], [ret, ['fix-word', [shl, ['+', pos, [ctz, hit]], 3]]]]
-                                ],
-                                ['set!', pos, ['+', pos, 16]]
-                            ]
-                        ]
-                    ]
-                ],
-                [
-                    portable,
-                    [
-                        while,
-                        ['<=', ['+', pos, 8], lim],
-                        [
-                            'let*',
-                            [
-                                [w, i64, [load, i64, sp, pos]],
-                                [q, i64, ['xor', w, 2459565876494606882]],
-                                [b, i64, ['xor', w, 6655295901103053916]],
-                                [low, i64, ['or', w, ['-', w, 2314885530818453536]]],
-                                [
-                                    m,
-                                    i64,
-                                    [
-                                        'or',
-                                        low,
-                                        [
-                                            'or',
-                                            ['and', ['-', q, 72340172838076673], ['xor', q, -1]],
-                                            ['and', ['-', b, 72340172838076673], ['xor', b, -1]]
-                                        ]
-                                    ]
-                                ],
-                                [hit, i64, ['and', m, -9187201950435737472]]
-                            ],
-                            ['if', ['!=', hit, 0], [ret, ['fix-word', [shl, ['+', pos, [shr, [ctz, hit], 3]], 3]]]]
-                        ],
-                        ['set!', pos, ['+', pos, 8]]
-                    ]
-                ]
-            ],
-            [
-                while,
-                ['<', pos, lim],
-                [
-                    'let',
-                    [[b, i64, [zext, i64, [load, i8, sp, pos]]]],
-                    [
-                        'if',
-                        ['or', ['<', b, 32], ['>=', b, 128], ['==', b, 34], ['==', b, 92]],
-                        [ret, ['fix-word', [shl, pos, 3]]]
-                    ]
-                ],
-                ['set!', pos, ['+', pos, 1]]
-            ],
-            [ret, ['fix-word', [shl, lim, 3]]]
-        ],
-        [
-            routine,
             "rt_w1d_bounded_scan",
             [[s, val], [start, val], ['end', val], [mode, i64], [target, i64]],
             '->',
@@ -18300,68 +18213,6 @@ xa_air_rt_w1d_bytes_routines() ->
                             ],
                             [portable, [tailcall, "rt_w1d_find_byte_words", sp, lo, hi, target]]
                         ]
-                    ]
-                ]
-            ]
-        ],
-        [
-            routine,
-            "rt_b_bytes_find_json_special",
-            [[s, val], [start, val], ['end', val]],
-            '->',
-            [val],
-            [attrs, noguard],
-            [
-                'let',
-                [[ws, i64, ['val->i64', s]], [a, i64, ['val->i64', start]], [b, i64, ['val->i64', 'end']]],
-                [
-                    'if',
-                    ['!=', ['and', ['or', ['xor', ws, 2], ['or', a, b]], 7], 0],
-                    [
-                        progn,
-                        ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
-                        [tailcall, "rt_prim_oob_val"]
-                    ]
-                ],
-                [
-                    'let*',
-                    [[n, i64, [load, i64, ['i64->ptr', ws], 6]], [lo, i64, [sar, a, 3]], [hi, i64, [sar, b, 3]]],
-                    ['if', ['<', hi, 0], ['set!', hi, 0]],
-                    ['if', ['>', hi, n], ['set!', hi, n]],
-                    ['if', ['<', lo, 0], ['set!', lo, 0]],
-                    ['if', ['>', lo, hi], ['set!', lo, hi]],
-                    [
-                        'if',
-                        ['==', ['tc-load', sandbox], 2],
-                        ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ['-', hi, lo], 6]]]
-                    ],
-                    ['if', ['==', lo, hi], [ret, ['fix-word', [shl, hi, 3]]]],
-                    [
-                        'let',
-                        [[sp, ptr, ['i64->ptr', ['+', ws, 14]]]],
-                        [
-                            'if',
-                            ['<', ['-', hi, lo], 16],
-                            [
-                                progn,
-                                [
-                                    while,
-                                    ['<', lo, hi],
-                                    [
-                                        'let',
-                                        [[c, i64, [zext, i64, [load, i8, sp, lo]]]],
-                                        [
-                                            'if',
-                                            ['or', ['<', c, 32], ['>=', c, 128], ['==', c, 34], ['==', c, 92]],
-                                            [ret, ['fix-word', [shl, lo, 3]]]
-                                        ]
-                                    ],
-                                    ['set!', lo, ['+', lo, 1]]
-                                ],
-                                [ret, ['fix-word', [shl, hi, 3]]]
-                            ]
-                        ],
-                        [tailcall, "rt_w1d_json_special", sp, lo, hi]
                     ]
                 ]
             ]
@@ -27752,6 +27603,203 @@ xa_air_rt_w1d_x64_simd_routines() ->
         )
     ).
 
+%% JSON special-byte scan routines (leaf SIMD/SWAR kernel + inline 16B SSE2 peel entrypoint on x86-64).
+xa_air_rt_w1d_json_special_routines() ->
+    [
+        [
+            routine,
+            "rt_w1d_json_special",
+            [[sp, ptr], [pos, i64], [lim, i64]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    'x86-64',
+                    [
+                        'if',
+                        ['<=', ['+', pos, 16], lim],
+                        [
+                            'let',
+                            [
+                                [bias, [vec, i8, 16], [vbcast, [vec, i8, 16], 96]],
+                                [quote_v, [vec, i8, 16], [vbcast, [vec, i8, 16], 34]],
+                                [slash_v, [vec, i8, 16], [vbcast, [vec, i8, 16], 92]]
+                            ],
+                            [
+                                while,
+                                ['<=', ['+', pos, 16], lim],
+                                [
+                                    'let*',
+                                    [
+                                        [w, [vec, i8, 16], [vload, [vec, i8, 16], sp, pos]],
+                                        [marked, [vec, i8, 16], [vor, w, [vor, [veq, w, quote_v], [veq, w, slash_v]]]],
+                                        [hit, i64, ['or', [vmask, marked], ['xor', [vmask, [vadd, w, bias]], 65535]]]
+                                    ],
+                                    ['if', ['!=', hit, 0], [ret, ['fix-word', [shl, ['+', pos, [ctz, hit]], 3]]]]
+                                ],
+                                ['set!', pos, ['+', pos, 16]]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    portable,
+                    [
+                        while,
+                        ['<=', ['+', pos, 8], lim],
+                        [
+                            'let*',
+                            [
+                                [w, i64, [load, i64, sp, pos]],
+                                [q, i64, ['xor', w, 2459565876494606882]],
+                                [b, i64, ['xor', w, 6655295901103053916]],
+                                [low, i64, ['or', w, ['-', w, 2314885530818453536]]],
+                                [
+                                    m,
+                                    i64,
+                                    [
+                                        'or',
+                                        low,
+                                        [
+                                            'or',
+                                            ['and', ['-', q, 72340172838076673], ['xor', q, -1]],
+                                            ['and', ['-', b, 72340172838076673], ['xor', b, -1]]
+                                        ]
+                                    ]
+                                ],
+                                [hit, i64, ['and', m, -9187201950435737472]]
+                            ],
+                            ['if', ['!=', hit, 0], [ret, ['fix-word', [shl, ['+', pos, [shr, [ctz, hit], 3]], 3]]]]
+                        ],
+                        ['set!', pos, ['+', pos, 8]]
+                    ]
+                ]
+            ],
+            [
+                while,
+                ['<', pos, lim],
+                [
+                    'let',
+                    [[b, i64, [zext, i64, [load, i8, sp, pos]]]],
+                    [
+                        'if',
+                        ['or', ['<', b, 32], ['>=', b, 128], ['==', b, 34], ['==', b, 92]],
+                        [ret, ['fix-word', [shl, pos, 3]]]
+                    ]
+                ],
+                ['set!', pos, ['+', pos, 1]]
+            ],
+            [ret, ['fix-word', [shl, lim, 3]]]
+        ],
+        [
+            routine,
+            "rt_b_bytes_find_json_special",
+            [[s, val], [start, val], ['end', val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            [
+                'let',
+                [[ws, i64, ['val->i64', s]], [a, i64, ['val->i64', start]], [b, i64, ['val->i64', 'end']]],
+                [
+                    'if',
+                    ['!=', ['and', ['or', ['xor', ws, 2], ['or', a, b]], 7], 0],
+                    [
+                        progn,
+                        ['if', ['!=', ['and', ws, 7], 2], [tailcall, "rt_w1d_err_not_str_val"]],
+                        [tailcall, "rt_prim_oob_val"]
+                    ]
+                ],
+                [
+                    'let*',
+                    [[n, i64, [load, i64, ['i64->ptr', ws], 6]], [lo, i64, [sar, a, 3]], [hi, i64, [sar, b, 3]]],
+                    ['if', ['<', hi, 0], ['set!', hi, 0]],
+                    ['if', ['>', hi, n], ['set!', hi, n]],
+                    ['if', ['<', lo, 0], ['set!', lo, 0]],
+                    ['if', ['>', lo, hi], ['set!', lo, hi]],
+                    [
+                        'if',
+                        ['==', ['tc-load', sandbox], 2],
+                        ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, ['-', hi, lo], 6]]]
+                    ],
+                    ['if', ['==', lo, hi], [ret, ['fix-word', [shl, hi, 3]]]],
+                    [
+                        'let',
+                        [[sp, ptr, ['i64->ptr', ['+', ws, 14]]]],
+                        [
+                            'if',
+                            ['<', ['-', hi, lo], 16],
+                            [
+                                progn,
+                                [
+                                    while,
+                                    ['<', lo, hi],
+                                    [
+                                        'let',
+                                        [[c, i64, [zext, i64, [load, i8, sp, lo]]]],
+                                        [
+                                            'if',
+                                            ['or', ['<', c, 32], ['>=', c, 128], ['==', c, 34], ['==', c, 92]],
+                                            [ret, ['fix-word', [shl, lo, 3]]]
+                                        ]
+                                    ],
+                                    ['set!', lo, ['+', lo, 1]]
+                                ],
+                                [ret, ['fix-word', [shl, hi, 3]]]
+                            ]
+                        ],
+                        [
+                            impl,
+                            [
+                                'x86-64',
+                                [
+                                    'let*',
+                                    [
+                                        [w, [vec, i8, 16], [vload, [vec, i8, 16], sp, lo]],
+                                        [bias, [vec, i8, 16], [vbcast, [vec, i8, 16], 96]],
+                                        [quote_v, [vec, i8, 16], [vbcast, [vec, i8, 16], 34]],
+                                        [slash_v, [vec, i8, 16], [vbcast, [vec, i8, 16], 92]],
+                                        [marked, [vec, i8, 16], [vor, w, [vor, [veq, w, quote_v], [veq, w, slash_v]]]],
+                                        [hit, i64, ['or', [vmask, marked], ['xor', [vmask, [vadd, w, bias]], 65535]]]
+                                    ],
+                                    ['if', ['!=', hit, 0], [ret, ['fix-word', [shl, ['+', lo, [ctz, hit]], 3]]]],
+                                    ['set!', lo, ['+', lo, 16]],
+                                    ['if', ['==', lo, hi], [ret, ['fix-word', [shl, hi, 3]]]],
+                                    [
+                                        'if',
+                                        ['<', ['-', hi, lo], 16],
+                                        [
+                                            progn,
+                                            [
+                                                while,
+                                                ['<', lo, hi],
+                                                [
+                                                    'let',
+                                                    [[c, i64, [zext, i64, [load, i8, sp, lo]]]],
+                                                    [
+                                                        'if',
+                                                        ['or', ['<', c, 32], ['>=', c, 128], ['==', c, 34], ['==', c, 92]],
+                                                        [ret, ['fix-word', [shl, lo, 3]]]
+                                                    ]
+                                                ],
+                                                ['set!', lo, ['+', lo, 1]]
+                                            ],
+                                            [ret, ['fix-word', [shl, hi, 3]]]
+                                        ]
+                                    ],
+                                    [tailcall, "rt_w1d_json_special", sp, lo, hi]
+                                ]
+                            ],
+                            [portable, [tailcall, "rt_w1d_json_special", sp, lo, hi]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Public export assembling all Wave 1 Data Alien-S v2 routine groups for AIR runtime lowering.
 xa_air_rt_w1d_routines() ->
     _Th1 = xa_air_rt_w1d_helper_routines(),
@@ -27760,8 +27808,9 @@ xa_air_rt_w1d_routines() ->
     _Th4 = xa_append_fast(xa_air_rt_w1d_pvec_routines(), _Th3),
     _Th5 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), _Th4),
     _Th6 = xa_append_fast(xa_air_rt_w1d_bytes_routines(), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _Th6),
-    xa_append_fast(xa_air_rt_w1d_poly_routines(), _Th7).
+    _Th7 = xa_append_fast(xa_air_rt_w1d_json_special_routines(), _Th6),
+    _Th8 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _Th7),
+    xa_append_fast(xa_air_rt_w1d_poly_routines(), _Th8).
 
 %% Alien semantics helpers
 
