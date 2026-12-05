@@ -1621,7 +1621,7 @@
        ((equal t0 "function") "fn")
        ((xa-typ-is-vecn-p t0)
         (let ((vk (xa-typ-vecn-kind t0)))
-          (xa-gtyp-mk-vn vk (if (equal vk "vec") nil (xa-vecn-packed-elem vk)) (xa-typ-vecn-len t0))))
+          (xa-gtyp-mk-vn vk (if (equal vk "vec") nil (xa-vecn-packed-elem vk)) (xa-vecn-desc-len-term t0))))
        ((xa-typ-is-tup-p t0) "vec")
        ((xa-typ-is-opt-p t0)
         (let ((in (xa-typ-opt-inner t0)))
@@ -1939,7 +1939,7 @@
      (xa-gtyp-raw-cont (xa-gtyp-eff-term rawt tmap) tmap st0 kstk))
     ((not (null (xa-vecn-parse rawt)))
      (let* ((pr (xa-vecn-parse rawt))
-            (vn (xa-vecn-check-len pr rawt))
+            (vn (xa-vecn-raw-len pr rawt tmap st0))
             (vk (nth 0 pr)))
        (if (equal vk "vec")
          (xa-gtyp-raw-eval (nth 1 pr) tmap st0 (cons (list 10 vk vn) kstk))
@@ -2236,7 +2236,7 @@
       ((and (pairp d) (equal (car d) "u"))
        (xa-gtyp-resolve-ev (nth 1 d) subst (cons (list 3 (nth 2 d)) kstk) (+ n 1)))
       ((xa-gtyp-vn-p d)
-       (xa-gtyp-resolve-ev (nth 2 d) subst (cons (list 10 (nth 1 d) (nth 3 d) (xa-nth-safe 4 d)) kstk) (+ n 1)))
+       (xa-gtyp-resolve-ev (nth 2 d) subst (cons (list 10 (nth 1 d) (xa-vecn-resolve-len (nth 3 d) subst) (xa-nth-safe 4 d)) kstk) (+ n 1)))
       (t (xa-gtyp-resolve-cont d subst kstk (+ n 1))))))
 
 ;; Continuation step of `xa-gtyp-resolve-eval` rebuilding resolved `"g"`, `"h"`, `"values"`, `"?"`, `"fn"`, and `"u"` terms.
@@ -2358,8 +2358,8 @@
          (xa-gtyp-fmt-cont-n (xa-gtyp-fmt-eff d) subst kstk n1))
         ((xa-gtyp-vn-p d)
          (if (equal (nth 1 d) "vec")
-           (xa-gtyp-fmt-eval-n (nth 2 d) subst (cons (list 6 "vec" (str (nth 3 d))) kstk) n1)
-           (xa-gtyp-fmt-cont-n (cat "(" (cat (nth 1 d) (cat " " (cat (str (nth 3 d)) ")")))) subst kstk n1)))
+           (xa-gtyp-fmt-eval-n (nth 2 d) subst (cons (list 6 "vec" (xa-vecn-fmt-len (nth 3 d) subst)) kstk) n1)
+           (xa-gtyp-fmt-cont-n (cat "(" (cat (nth 1 d) (cat " " (cat (xa-vecn-fmt-len (nth 3 d) subst) ")")))) subst kstk n1)))
         (t (xa-gtyp-fmt-cont-n "any" subst kstk n1))))))
 
 ;; Continuation step of `xa-gtyp-fmt-eval-n` formatting `(Name Arg1 Arg2)`, `(? T)`, `(fn (A B) R [eff])`, and `(union A B)`.
@@ -3503,54 +3503,6 @@
     ((xa-gtyp-vec-tp-p tp) (list "tp" (nth 1 tp)))
     ((xa-gtyp-has-vec-tp-p (list tp)) (xa-gtyp-strip-vec-tp-ev tp nil))
     (t tp)))
-
-;; Unifies a length-indexed vector term against its partner, enforcing the one-way widening of the feature:
-;; `(vec T N)` flows into `(vec T)` / `vec` / an N-element tuple (and a packed `(f64-vec N)` into `f64-vec`),
-;; an exactly N-element vector literal flows into `(vec T N)`, and every other pairing (reverse widening or a
-;; mismatched length) is rejected so a length index is never invented or silently dropped.
-(def xa-gtyp-unify-vn (t1 t2 rem subst n)
-  (cond
-    ((and (xa-gtyp-vn-p t1) (xa-gtyp-vn-p t2))
-     (if (and (equal (nth 1 t1) (nth 1 t2)) (equal (nth 3 t1) (nth 3 t2)))
-       (if (xa-gtyp-cov-arg-ok-p (nth 2 t1) (nth 2 t2) subst)
-         (xa-gtyp-unify-loop-n (cons (cons (nth 2 t1) (nth 2 t2)) rem) subst n)
-         (cons nil subst))
-       (cons nil subst)))
-    ((xa-gtyp-vn-p t1)
-     (cond
-       ((equal t2 (nth 1 t1)) (xa-gtyp-unify-loop-n rem subst n))
-       ((and (equal (nth 1 t1) "vec") (pairp t2) (equal (car t2) "g")
-          (equal (nth 1 t2) "vec") (equal (xa-list-len (nth 2 t2)) 1))
-        (if (xa-gtyp-cov-arg-ok-p (nth 2 t1) (car (nth 2 t2)) subst)
-          (xa-gtyp-unify-loop-n (cons (cons (nth 2 t1) (car (nth 2 t2))) rem) subst n)
-          (cons nil subst)))
-       ((and (equal (nth 1 t1) "vec") (pairp t2) (equal (car t2) "g")
-          (equal (nth 1 t2) "tuple") (equal (xa-list-len (nth 2 t2)) (nth 3 t1)))
-        (xa-gtyp-unify-loop-n (xa-gtyp-push-one-to-all (nth 2 t1) (nth 2 t2) rem) subst n))
-       (t (cons nil subst))))
-    ((null (equal (nth 1 t2) "vec")) (cons nil subst))
-    ((and (pairp t1) (equal (car t1) "h") (equal (nth 1 t1) "vec")
-       (equal (xa-list-len (xa-nth-safe 2 t1)) (nth 3 t2)))
-     (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one (xa-nth-safe 2 t1) (nth 2 t2) rem) subst n))
-    ((and (pairp t1) (equal (car t1) "g") (equal (nth 1 t1) "tuple")
-       (equal (xa-list-len (nth 2 t1)) (nth 3 t2)))
-     (xa-gtyp-unify-loop-n (xa-gtyp-push-all-to-one (nth 2 t1) (nth 2 t2) rem) subst n))
-    ((and (pairp t1) (equal (car t1) "g") (equal (nth 1 t1) "vec")
-       (equal (xa-list-len (nth 2 t1)) 1)
-       (equal (xa-gtyp-vec-lit-len t1) (nth 3 t2)))
-     (if (xa-gtyp-cov-arg-ok-p (car (nth 2 t1)) (nth 2 t2) subst)
-       (xa-gtyp-unify-loop-n (cons (cons (car (nth 2 t1)) (nth 2 t2)) rem) subst n)
-       (cons nil subst)))
-    (t (cons nil subst))))
-
-;; Statically known element count of an inferred `(vec ...)` literal term (`'empty` marks the zero-element
-;; literal), or `nil` when the term carries no literal element list.
-(def xa-gtyp-vec-lit-len (t0)
-  (let ((lits (xa-nth-safe 3 t0)))
-    (cond
-      ((pairp lits) (xa-list-len lits))
-      ((eq lits 'empty) 0)
-      (t nil))))
 
 ;; Explicit-stack HM + gradual + subtyping unifier (`car` = actual, `cdr` = expected) supporting `any`, `"nil"`,
 ;; nullable `"?"`, `"values"`, `"tuple"`, `"future"`, `"fn"` sub-effecting, `"uv"`, `"tp"`, structs, and `"h"`.
@@ -5902,7 +5854,8 @@
                         (cat hn
                           (cat " expected "
                             (cat (xa-gtyp-fmt-eval tk (car dyn) nil)
-                              (cat ", got " (xa-gtyp-fmt-eval ta (car dyn) nil)))))))))))))))))
+                              (cat ", got " (cat (xa-gtyp-fmt-eval ta (car dyn) nil)
+                                             (xa-vecn-arg-len-note da dk (car dyn)))))))))))))))))))
 
 ;; Recognizes an unshadowed list/vector literal constructor (`(list ...)`, `(vec ...)`, a quoted proper list or
 ;; vector, or a `#(...)` literal). The type the checker infers for such an expression lists exactly the element
@@ -6293,63 +6246,6 @@
   (and (stringp t0)
     (xa-str-in t0 "i64" "f64" "bool" "str" "sym" "slice" "strbuf" "pid" "fn" "future" "nil")))
 
-;; Constant index of an indexing call on a DECLARED length-indexed vector; a length merely inferred from a
-;; `*-make` call yields `nil` so such a call keeps the runtime trap its `xa-try` callers expect.
-(def xa-gtyp-vecn-decl-idx (t0 args_orig)
-  (if (xa-gtyp-vn-inferred-p t0) nil (nth 1 args_orig)))
-
-;; Rejects a compile-time constant index that provably traps on a length-indexed vector, accepting the
-;; negative-from-the-end form `-N .. -1` exactly as the runtime does.
-(def xa-gtyp-chk-vecn-idx (hn idx n state)
-  (if (and (numberp idx) (null (f64p idx)) (or (< idx (- 0 n)) (>= idx n)))
-    (error
-      (cat "Type error in "
-        (cat (vec-ref state 0)
-          (cat ": index "
-            (cat (str idx)
-              (cat " out of bounds for " (cat hn (cat " on a length-" (str n) " vector"))))))))
-    t))
-
-;; Names the length-indexed vector kind a packed builtin operates on (`"f64-vec-ref"` -> `"f64-vec"`), or
-;; `nil` when `hn` is not one of the packed `*-ref` / `*-set` / `*-make` operations at that arity.
-(def xa-gtyp-packed-bi-kind (hn argc)
-  (let ((n (len hn)))
-    (cond
-      ((and (equal argc 2) (> n 4) (equal (sub hn (- n 4) n) "-ref")) (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 4))))
-      ((and (equal argc 3) (> n 4) (equal (sub hn (- n 4) n) "-set")) (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 4))))
-      ((and (equal argc 2) (> n 5) (equal (sub hn (- n 5) n) "-make")) (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 5))))
-      (t nil))))
-
-;; Returns `k` when it names a packed flat vector kind, else `nil`.
-(def xa-gtyp-packed-kind-or-nil (k)
-  (if (xa-vecn-packed-kind-p k) k nil))
-
-;; Names the packed vector kind CONSTRUCTED by a 1-argument `*-from-list` builtin, which is the only way
-;; `f64-vec` values are built, so `(f64-vec N)` stays an inhabitable type rather than a dead annotation.
-(def xa-gtyp-packed-fromlist-kind (hn argc)
-  (let ((n (len hn)))
-    (if (and (equal argc 1) (> n 10) (equal (sub hn (- n 10) n) "-from-list"))
-      (xa-gtyp-packed-kind-or-nil (sub hn 0 (- n 10)))
-      nil)))
-
-;; Names the packed vector kind of a LENGTH-PRESERVING elementwise builtin (`f64-vec-add`, `f64-vec-mul`,
-;; `f64-vec-scale`, `f32-vec-add`, `f32-vec-scale`, `i32-vec-add`), whose result has exactly the length of
-;; its first argument; `*-set` keeps its length through `xa-gtyp-eval-packed-vecn`'s 3-argument path.
-(def xa-gtyp-packed-keeplen-kind (hn argc)
-  (cond
-    ((not (equal argc 2)) nil)
-    ((xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale") "f64-vec")
-    ((xa-str-in hn "f32-vec-add" "f32-vec-scale") "f32-vec")
-    ((equal hn "i32-vec-add") "i32-vec")
-    (t nil)))
-
-;; Reports whether `hn` at arity `argc` is a packed vector operation whose length-indexed behavior
-;; `xa-gtyp-eval-packed-vecn` refines (`*-ref` / `*-set` / `*-make`, `*-from-list`, length-preserving ops).
-(def xa-gtyp-packed-bi-p (hn argc)
-  (or (not (null (xa-gtyp-packed-bi-kind hn argc)))
-    (not (null (xa-gtyp-packed-fromlist-kind hn argc)))
-    (not (null (xa-gtyp-packed-keeplen-kind hn argc)))))
-
 ;; Length of a literal list argument (`(list e ...)`, `'(e ...)`, `nil`) written at a call site, or `nil`
 ;; when the argument is anything else or `list` is shadowed by a local or user definition.
 (def xa-gtyp-lit-list-len (x env state)
@@ -6365,54 +6261,6 @@
        (xa-gtyp-unshadowed-bi-p (str (car x)) env state))
      (xa-list-len (cdr x)))
     (t nil)))
-
-;; Refines a packed vector builtin on a length-indexed receiver: `*-make` and `*-from-list` with a literal
-;; length infer `(f64-vec N)`, an elementwise op keeps its first argument's length, `*-ref` / `*-set` reject
-;; a provably out-of-range constant index, and `*-set` keeps the length in its result. Returns `nil` when no
-;; length index is involved so the generic path applies.
-(def xa-gtyp-eval-packed-vecn (hn argc args_orig arg_vals env state dyn)
-  (let ((vk (xa-gtyp-packed-bi-kind hn argc)))
-    (cond
-      ((null vk) (xa-gtyp-eval-packed-vecn-ext hn argc args_orig arg_vals env state dyn))
-      ((equal argc 2)
-       (if (equal (sub hn (- (len hn) 5) (len hn)) "-make")
-         (let ((nlit (car args_orig))
-               (dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn)))
-           (if (xa-vecn-len-ok-p nlit)
-             (cons (xa-gtyp-mk-vn-k vk (xa-vecn-packed-elem vk) nlit 'inf) dyn1)
-             (cons vk dyn1)))
-         (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
-           (if (null (xa-gtyp-vn-p t0))
-             nil
-             (let* ((dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn))
-                    (_b (xa-gtyp-chk-vecn-idx hn (xa-gtyp-vecn-decl-idx t0 args_orig) (nth 3 t0) state)))
-               (cons (xa-vecn-packed-elem vk) dyn1))))))
-      (t
-       (let ((t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
-         (if (null (xa-gtyp-vn-p t0))
-           nil
-           (let* ((dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn))
-                  (_b (xa-gtyp-chk-vecn-idx hn (xa-gtyp-vecn-decl-idx t0 args_orig) (nth 3 t0) state)))
-             (cons t0 dyn1))))))))
-
-;; Length-index refinement of the packed builtins outside the `*-ref` / `*-set` / `*-make` trio: a
-;; `*-from-list` of a literal list of length `N` infers `(kind N)`, and an elementwise op inherits the
-;; length index of its first argument. Lengths inferred here stay marked `'inf`, so they type-check as
-;; `(f64-vec N)` without ever turning a runtime bounds trap into a compile-time rejection.
-(def xa-gtyp-eval-packed-vecn-ext (hn argc args_orig arg_vals env state dyn)
-  (let ((fk (xa-gtyp-packed-fromlist-kind hn argc)))
-    (if (not (null fk))
-      (let ((nlit (xa-gtyp-lit-list-len (car args_orig) env state))
-            (dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn)))
-        (if (and (not (null nlit)) (xa-vecn-len-ok-p nlit))
-          (cons (xa-gtyp-mk-vn-k fk (xa-vecn-packed-elem fk) nlit 'inf) dyn1)
-          (cons fk dyn1)))
-      (let ((kk (xa-gtyp-packed-keeplen-kind hn argc))
-            (t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
-        (if (or (null kk) (null (xa-gtyp-vn-p t0)) (null (equal (nth 1 t0) kk)))
-          nil
-          (let ((dyn1 (xa-gtyp-chk-bi-args hn argc arg_vals 0 state dyn)))
-            (cons (xa-gtyp-mk-vn-k kk (xa-vecn-packed-elem kk) (nth 3 t0) 'inf) dyn1)))))))
 
 ;; Explicit-stack test for effect information anywhere inside an instantiated type term: a function type
 ;; carrying a non-empty effect annotation, or a bare effect argument. Only such a slot needs the precise
@@ -12440,17 +12288,17 @@
            (n (xa-typ-vecn-len pt)))
        (cond
          ((equal k "vec")
-          (list 'and (list '__xa_plain_vec_p vsym) (list '__xa_b_fx= (list '__xa_b_vec-len vsym) n)))
+          (xa-vecn-guard-and-len (list '__xa_plain_vec_p vsym) (list '__xa_b_vec-len vsym) n))
          ((equal k "f64-vec")
-          (list 'and (list '__xa_b_f64-vecp vsym) (list '__xa_b_fx= (list '__xa_b_f64-vec-len vsym) n)))
+          (xa-vecn-guard-and-len (list '__xa_b_f64-vecp vsym) (list '__xa_b_f64-vec-len vsym) n))
          ((equal k "i64-vec")
-          (list 'and (list '__xa_b_i64-vecp vsym) (list '__xa_b_fx= (list '__xa_b_i64-vec-len vsym) n)))
+          (xa-vecn-guard-and-len (list '__xa_b_i64-vecp vsym) (list '__xa_b_i64-vec-len vsym) n))
          ((equal k "f32-vec")
-          (list 'and (list '__xa_b_f32-vecp vsym) (list '__xa_b_fx= (list '__xa_b_f32-vec-len vsym) n)))
+          (xa-vecn-guard-and-len (list '__xa_b_f32-vecp vsym) (list '__xa_b_f32-vec-len vsym) n))
          ((equal k "i32-vec")
-          (list 'and (list '__xa_b_i32-vecp vsym) (list '__xa_b_fx= (list '__xa_b_i32-vec-len vsym) n)))
+          (xa-vecn-guard-and-len (list '__xa_b_i32-vecp vsym) (list '__xa_b_i32-vec-len vsym) n))
          (t
-          (list 'and (list '__xa_b_u8-vecp vsym) (list '__xa_b_fx= (list '__xa_b_u8-vec-len vsym) n))))))
+          (xa-vecn-guard-and-len (list '__xa_b_u8-vecp vsym) (list '__xa_b_u8-vec-len vsym) n)))))
     ((xa-typ-is-tup-p pt)
      (let ((n (xa-parse-uint-str (sub pt 4 (len pt)) 0 0)))
        (list 'and (list '__xa_plain_vec_p vsym) (list '__xa_b_fx= (list '__xa_b_vec-len vsym) n))))

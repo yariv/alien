@@ -7746,8 +7746,10 @@
 ;; Pair a length-indexed descriptor's AIR kind with the fixed length parsed from its `<N>` suffix, or nil
 ;; when the suffix is not a decimal count.
 (def xa-air-l-vn-mk (kind ns)
-  (let ((n (xa-air-l-parse-uint ns)))
-    (if (null n) nil (cons kind n))))
+  (if (xa-vecn-sym-suffix-p ns)
+    (cons kind nil)
+    (let ((n (xa-air-l-parse-uint ns)))
+      (if (null n) nil (cons kind n)))))
 
 ;; Split a Wave-T9B length-indexed vector descriptor (`"vecn:4"`, `"f64vn:16"`, `"i64vn:15"`, `"f32vn:8"`,
 ;; `"i32vn:4"`, `"u8vn:16"`) into `(air-kind . N)`; nil for every other normalized type code. `"vecn:<N>"` is a
@@ -7809,10 +7811,9 @@
      ;; element-kind predicate and then the element count `len` reads from the header.
      (let ((sp (xa-air-l-vn-spec pt)))
        (if (equal (car sp) "vec")
-         (list 'and (list '__xa_plain_vec_p var-sym)
-               (list '__xa_b_fx= (list '__xa_b_vec-len var-sym) (cdr sp)))
-         (list 'and (xa-air-l-cmod-prim-guard-expr var-sym (car sp))
-               (list '__xa_b_fx= (list '__xa_b_len var-sym) (cdr sp))))))
+         (xa-vecn-guard-and-len (list '__xa_plain_vec_p var-sym) (list '__xa_b_vec-len var-sym) (cdr sp))
+         (xa-vecn-guard-and-len (xa-air-l-cmod-prim-guard-expr var-sym (car sp))
+           (list '__xa_b_len var-sym) (cdr sp)))))
     ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
      (let ((n (xa-air-l-parse-uint (sub pt 4 (len pt)))))
        (if (null n)
@@ -8000,7 +8001,8 @@
     body
     (let* ((p (car rparams))
            (pt (car rptypes))
-           (g (xa-air-l-cmod-struct-guard-expr p pt cmod))
+           (g0 (xa-air-l-cmod-struct-guard-expr p pt cmod))
+           (g (xa-vecn-join-guard g0 (xa-vecn-param-len-guard p pt (cdr rparams) (cdr rptypes))))
            (nbody (if (null g)
                     body
                     (list (list 'if g (xa-air-l-cmod-body-expr body) '(__xa_b_error "Runtime type error\n"))))))
@@ -8120,7 +8122,10 @@
     ((not (null (xa-air-l-vn-spec pt)))
      ;; A plain `"vecn:<N>"` is exactly a `tup` check; a typed one keeps its element kind in the descriptor.
      (let ((sp (xa-air-l-vn-spec pt)))
-       (if (equal (car sp) "vec") (list 'tup (cdr sp)) (list 'tvec (car sp) (cdr sp)))))
+       (cond
+         ((null (cdr sp)) (xa-air-l-cmod-guard-kind-str (car sp)))
+         ((equal (car sp) "vec") (list 'tup (cdr sp)))
+         (t (list 'tvec (car sp) (cdr sp))))))
     ((and (fx>= (len pt) 5) (equal (sub pt 0 4) "tup:"))
      (let ((n (xa-air-l-parse-uint (sub pt 4 (len pt)))))
        (if (null n) nil (list 'tup n))))

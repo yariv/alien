@@ -37,6 +37,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Typed Variadic Rest Parameters (`&rest`)](#typed-variadic-rest-parameters-rest)
    - [Effect-Parameterized `struct`, `data` & `type` (`!e`)](#effect-parameterized-struct-data--type-e)
    - [Length-Indexed Vectors (`(vec T N)`)](#length-indexed-vectors-vec-t-n)
+   - [Polymorphic Length Parameters (`(f64-vec N)`)](#polymorphic-length-parameters-f64-vec-n)
    - [Lightweight Traits & Constrained Generics (`trait`, `impl`)](#lightweight-traits--constrained-generics-trait-impl)
    - [Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)](#renderer-and-formatter-mapping-alien-render-alien-fmt)
    - [Opt-In Strict Typing (`--strict-types`)](#opt-in-strict-typing---strict-types)
@@ -811,9 +812,30 @@ A vector annotation may carry a literal, non-negative **length index** `N` after
 - **Representation**: A length index is an annotation, not a new value kind. `(f64-vec 4)` is the same packed `f64-vec` at runtime as a bare `f64-vec`, so no conversion, copy, or extra header is involved.
 - **Bounds-check elimination**: The declared length is recorded as the AIR [`(len-of V)`](AIR.md#42-facts) fact on the annotated value, which is what `-O2` bounds-check elimination (BCE) consumes to discharge constant indices and loop indices proven inside `0..N`. As with every AIR fact, it stays pinned to the annotation that justifies it.
 - **Unindexed forms stay valid**: Bare `vec`, `(vec T)`, and the packed vector names keep their gradual meanings; only a literal natural number in the length position turns an annotation into a length-indexed one.
-- **Literal lengths only**: The length position accepts a literal natural number and nothing else, so a symbolic `(vec T n)` is rejected (`Type vec expects 1 type argument, got 2`). Write `(vec i64 4)` or `(f64-vec 4)` when the length is known, and the unindexed form when it is not.
+- **Literal or polymorphic lengths**: The length position accepts a literal natural number or a length parameter declared in a generic header (see [Polymorphic Lengths](#polymorphic-length-parameters-f64-vec-n) below). A symbolic name that no header declares is rejected (`undeclared length parameter n`).
 - **Verification**: `alien-verify` reads a parameter length index as an implicit `requires` and a `def` return length index as an implicit `ensures`, so `(def third ((v (vec i64 3))) -> i64 (vec-ref v 2))` discharges its bound with no handwritten contract. Float lanes carry no modelled length, so `(f64-vec N)` and `(f32-vec N)` fail closed under `alien-verify` (`Unmodelled float-lane length index`) even though the compiler accepts them; see [Verification & Security](verification-and-security.md#model-fidelity-policy).
 - **Nesting**: Length indexes compose, so `(vec (vec i64 2) 3)` is a 3-element vector of 2-element vectors.
+
+### Polymorphic Length Parameters (`(f64-vec N)`)
+
+A length does not have to be known when the function is written. Declare a name in the generic header and use it in any length position, and the function becomes polymorphic in the length the same way it is polymorphic in a type variable:
+
+```lisp
+(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))
+
+(def (scale N) ((v (f64-vec N)) (k f64)) -> (f64-vec N) (f64-vec-scale v k))
+
+;; Type variables, a length variable and an effect variable compose in one header.
+(def (appn a b N !e) ((xs (vec a N)) (f (fn (a) b !e))) -> b !e (funcall f (vec-ref xs 0)))
+```
+
+- **Where a length parameter may appear**: in the length slot of all six vector families (`(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)`, and their `!T` unique forms), in return types, and inside container types such as `(pair (f64-vec N) (f64-vec N))`, `(list (f64-vec N))` and `(fn ((f64-vec N)) f64)`.
+- **Call-site unification**: each call solves `N` from its arguments. `(dot v4 v4)` fixes `N = 4` and a `-> (f64-vec N)` return then reads as `(f64-vec 4)` at that call site, while `(dot v4 v8)` is a compile-time `vector length mismatch: expected 4, got 8`.
+- **Rigid inside the body**: while a generic body is checked, its own `N` is rigid, so `(dot a b)` inside `(def (outer N) ((a (f64-vec N)) (b (f64-vec N))) ...)` type-checks with no concrete length, and `(def (bad M N) ((a (f64-vec M)) (b (f64-vec N))) ...)` calling `(dot a b)` is rejected with `length mismatch: m vs n`. Returning a fixed `(f64-vec 4)` where the declared return is a rigid `(f64-vec N)` is rejected for the same reason.
+- **One role per parameter**: a declared parameter is either a value type variable or a length variable, never both; `(def (bad A) ((a (f64-vec A)) (b A)) ...)` is rejected.
+- **Gradual unindexed arguments**: an unindexed `f64-vec` claims no length, so it flows into a `(f64-vec N)` parameter in gradual mode and is checked by the runtime entry guard below. Under `--strict-types` it is rejected, because strict mode requires the length to be proven rather than deferred.
+- **Runtime entry guard**: when a `def` declares two or more vector parameters sharing one length parameter, the entry block checks `(len b) == (len a)` against the first such parameter and raises `Runtime type error` on a mismatch. The guard is part of the function's entry checks, so it holds under `-O1`, `-O2`, GC64K, `--no-typecheck`, `--sandbox`, `--safe-jit` and on AArch64. The exact count is not known until the call, so a symbolic-length parameter checks only its vector kind plus this equality, where a literal length checks the count directly.
+- **Across compilation units**: a length parameter survives the XIF1 interface signature and the XSG8 interface hash, so an exported `(def (dotn N) ...)` keeps its length polymorphism (and its mismatch rejections) through the incremental `.xao` linker.
 
 ### Lightweight Traits & Constrained Generics (`trait`, `impl`)
 

@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: an UNINDEXED `f64-vec` carries no length claim, so in gradual mode it flows into a
+;; symbolic-length parameter and the entry guard checks the lengths at run time instead.
+(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 (f64-vec-dot a b))
+(def mk ((k f64)) -> f64-vec (f64-vec-from-list (list k (f64+ k 1.0))))
+(def main () -> f64 (dot (mk 1.0) (mk 3.0)))

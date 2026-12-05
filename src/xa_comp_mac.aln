@@ -1147,80 +1147,6 @@
     (equal s "i32-vec")
     (equal s "u8-vec")))
 
-;; Recognizes the five packed length-indexed vector constructors, whose element type is fixed by the kind
-;; itself so `(f64-vec N)` takes only the compile-time length.
-(def xa-vecn-packed-kind-p (s)
-  (or (equal s "f64-vec")
-    (equal s "i64-vec")
-    (equal s "f32-vec")
-    (equal s "i32-vec")
-    (equal s "u8-vec")))
-
-;; Upper bound on a compile-time vector length index; it keeps `(vec T N)` lengths inside the fixnum range
-;; every static length computation (index bounds, descriptor strings) assumes.
-(def xa-vecn-max-len () 1048576)
-
-;; Tests whether `n` is a usable compile-time vector length literal (a non-negative fixnum within the budget).
-(def xa-vecn-len-ok-p (n)
-  (and (numberp n) (null (f64p n)) (>= n 0) (<= n (xa-vecn-max-len))))
-
-;; Element type term of a packed length-indexed vector kind (`f64`-valued vs `i64`-valued lanes).
-(def xa-vecn-packed-elem (kind)
-  (if (or (equal kind "f64-vec") (equal kind "f32-vec")) "f64" "i64"))
-
-;; Runtime descriptor prefix of a length-indexed vector kind, the locked `xa-norm-type` contract shared with
-;; the AIR lowering and evaluator guards (`(f64-vec 16)` -> `"f64vn:16"`).
-(def xa-vecn-desc-pfx (kind)
-  (cond
-    ((equal kind "vec") "vecn:")
-    ((equal kind "f64-vec") "f64vn:")
-    ((equal kind "i64-vec") "i64vn:")
-    ((equal kind "f32-vec") "f32vn:")
-    ((equal kind "i32-vec") "i32vn:")
-    (t "u8vn:")))
-
-;; Builds the runtime descriptor string of a length-indexed vector type.
-(def xa-vecn-desc (kind n)
-  (cat (xa-vecn-desc-pfx kind) (str n)))
-
-;; Recovers the vector kind of a length-indexed runtime descriptor string, or `nil` for any other type code.
-(def xa-typ-vecn-kind (tp)
-  (cond
-    ((or (null (stringp tp)) (< (len tp) 6)) nil)
-    ((equal (sub tp 0 5) "vecn:") "vec")
-    ((equal (sub tp 0 6) "f64vn:") "f64-vec")
-    ((equal (sub tp 0 6) "i64vn:") "i64-vec")
-    ((equal (sub tp 0 6) "f32vn:") "f32-vec")
-    ((equal (sub tp 0 6) "i32vn:") "i32-vec")
-    ((equal (sub tp 0 5) "u8vn:") "u8-vec")
-    (t nil)))
-
-;; Tests whether a runtime descriptor string is length-indexed.
-(def xa-typ-is-vecn-p (tp)
-  (not (null (xa-typ-vecn-kind tp))))
-
-;; Parses the declared length out of a length-indexed runtime descriptor string.
-(def xa-typ-vecn-len (tp)
-  (let ((k (xa-typ-vecn-kind tp)))
-    (if (null k) nil (xa-parse-uint-str (sub tp (len (xa-vecn-desc-pfx k)) (len tp)) 0 0))))
-
-;; Recognizes the generic-unifier term of a length-indexed vector, `("vn" kind elem N)`.
-(def xa-gtyp-vn-p (tp)
-  (and (pairp tp) (equal (car tp) "vn")))
-
-;; Constructs the generic-unifier term of a length-indexed vector type.
-(def xa-gtyp-mk-vn (kind elem n)
-  (list "vn" kind elem n))
-
-;; Constructs a length-indexed vector term keeping the `'inf` marker of an INFERRED length (a `*-make`
-;; call), which constant-index bounds rejection must not treat as a programmer-declared length.
-(def xa-gtyp-mk-vn-k (kind elem n inf)
-  (if (null inf) (list "vn" kind elem n) (list "vn" kind elem n inf)))
-
-;; Tests whether a length-indexed vector term's length was inferred from a constructor rather than declared.
-(def xa-gtyp-vn-inferred-p (tp)
-  (not (null (xa-nth-safe 4 tp))))
-
 ;; Predicate testing whether a type symbol or string carries the `!` uniqueness-ownership prefix.
 (def xa-type-is-unique-p (typ)
   (cond
@@ -1231,36 +1157,6 @@
      (let ((s (str (car typ))))
        (and (> (len s) 0) (equal (at s 0) 33))))
     (t nil)))
-
-;; Recognizes a length-indexed vector type expression (`(vec T N)`, `(!vec T N)`, `(f64-vec N)`, `(!u8-vec N)`),
-;; returning `(kind elem-raw raw-N)` with the length argument still unvalidated, else `nil`.
-(def xa-vecn-parse (typ)
-  (if (or (null (pairp typ)) (null (symbolp (car typ))) (null (xa-proper-list-p typ)))
-    nil
-    (let* ((raw (string-downcase (str (car typ))))
-           (kind (if (and (> (len raw) 1) (equal (at raw 0) 33)) (sub raw 1 (len raw)) raw))
-           (args (cdr typ))
-           (argc (xa-list-len args)))
-      (cond
-        ((and (equal kind "vec") (equal argc 2) (xa-vecn-int-lit-p (nth 1 args)))
-         (list kind (nth 0 args) (nth 1 args)))
-        ((and (xa-vecn-packed-kind-p kind) (equal argc 1) (xa-vecn-int-lit-p (nth 0 args)))
-         (list kind nil (nth 0 args)))
-        (t nil)))))
-
-;; Tests whether a type argument is an integer literal, the only shape that turns `(vec T x)` into a
-;; length-indexed vector instead of the historical wrong-arity diagnostic.
-(def xa-vecn-int-lit-p (n)
-  (and (numberp n) (null (f64p n))))
-
-;; Validates the length argument of a parsed length-indexed vector type, raising a compile-time error for a
-;; negative or over-budget `N`.
-(def xa-vecn-check-len (pr typ)
-  (let ((n (nth 2 pr)))
-    (if (xa-vecn-len-ok-p n)
-      n
-      (error (cat "Type error: " (cat (nth 0 pr)
-                   (cat " length must be a non-negative integer literal <= 1048576, got " (str (nth 2 pr)))))))))
 
 ;; Strips the `!` prefix and enforces that only FBIP-capable container types carry uniqueness annotations.
 (def xa-type-unique-base (typ)
@@ -1760,7 +1656,7 @@
              ((not (null (xa-vecn-parse expr)))
               (let ((pr (xa-vecn-parse expr)))
                 (cond
-                  ((null (xa-vecn-len-ok-p (nth 2 pr))) nil)
+                  ((null (xa-vecn-len-arg-ok-p (nth 2 pr) stbl isstypes tpset allow_alltp)) nil)
                   ((and (equal (at s 0) 33) (not (null intarg))) nil)
                   ((equal (nth 0 pr) "vec")
                    (xa-is-type-expr-loop (cons (cons (nth 1 pr) t) rem) stbl isstypes tpset allow_alltp strict))
@@ -1881,7 +1777,7 @@
            (cond
              ((not (null (xa-vecn-parse expr)))
               (let* ((pr (xa-vecn-parse expr))
-                     (_n (xa-vecn-check-len pr expr)))
+                     (_n (xa-vecn-norm-len pr expr stbl isstypes tpset allow_alltp)))
                 (cond
                   ((and (equal (at hs 0) 33) (not (null intarg)))
                    (error "Type error: uniqueness annotation ! is only allowed at top level"))
@@ -2045,7 +1941,7 @@
       ((or (equal typ 0) (equal typ 1)) typ)
       ((not (null (xa-vecn-parse typ)))
        (let ((pr (xa-vecn-parse typ)))
-         (xa-vecn-desc (nth 0 pr) (xa-vecn-check-len pr typ))))
+         (xa-vecn-desc (nth 0 pr) (xa-vecn-norm-len pr typ stbl isstypes tpset allow_alltp))))
       ((xa-type-is-unique-p typ) (xa-type-unique-base typ))
       ((stringp typ)
        (cond
@@ -7091,7 +6987,8 @@
        ((and (>= n 3) (symbolp (car args)) (null (null (car args))))
         (xa-chk-shape-params (nth 1 args)))
        ((and (>= n 3) (pairp (car args)) (xa-proper-list-p (car args)) (symbolp (car (car args))) (null (null (car (car args)))))
-        (let ((_hi (xa-parse-fn-hdr (car args) "Function error")))
+        (let* ((hi (xa-parse-fn-hdr (car args) "Function error"))
+               (_rl (xa-vecn-chk-sig-roles hi args)))
           (xa-chk-shape-params (nth 1 args))))
        (t (error "defun requires name, params, and body"))))
     ((equal hn "return-val")
