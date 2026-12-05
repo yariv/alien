@@ -268,6 +268,8 @@
 (def run-pure (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
     (run-modes repo-dir alien "exp_script_pure --caps none" "tests/exp_script_pure_test.aln" (list "--caps" "none") "wave1-cli-ok)" (all-modes))
+    (run-modes repo-dir alien "exp_xlang compact JSON, crypto, DEFLATE and CSV parity" "tests/exp_xlang_lib_regression_test.aln"
+      (list "--caps" "none") "EXP_XLANG_LIB_REGRESSION_OK" (all-modes))
     (run-modes repo-dir alien "exp_script_raises" "tests/exp_script_raises_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "exp_r24_typed_surface" "tests/exp_r24_typed_surface_test.aln" nil "ALL_TESTS_PASSED" (all-modes))
     (run-modes repo-dir alien "stdlib_result_recovery --caps none" "tests/stdlib_result_recovery_test.aln" (list "--caps" "none") "(t t t t t t)" (all-modes))
