@@ -2798,15 +2798,11 @@
          (xat-sl-ls dir prefix (cdr ents) (cons (cat prefix e) files) dirs))
         (t (xat-sl-ls dir prefix (cdr ents) files dirs))))))
 
-;; Prefix each name with `pfx`, skipping the name `skip`.
-(def- xat-sl-prefix-all (pfx names skip acc)
-  (cond
-    ((null names) acc)
-    ((equal (car names) skip) (xat-sl-prefix-all pfx (cdr names) skip acc))
-    (t (xat-sl-prefix-all pfx (cdr names) skip (cons (cat pfx (car names)) acc)))))
+;; Prefix each name with `pfx`.
+(def- xat-sl-prefix-all (pfx names acc)
+  (if (null names) acc (xat-sl-prefix-all pfx (cdr names) (cons (cat pfx (car names)) acc))))
 
-;; Collect `.aln` files of each pending repo-relative directory; deep walks recurse into subdirectories, and a top-level
-;; `tools` walk descends one level (except tools/cli, the macOS compiler entrypoint).
+;; Collect `.aln` files of each pending repo-relative directory, recursing into every subdirectory when deep.
 (def- xat-sl-walk (root pend deep acc) !fs-ro
   (if (null pend)
     acc
@@ -2815,15 +2811,13 @@
       (if (not (xat-stat-exists abs))
         (xat-sl-walk root (cdr pend) deep acc)
         (bind (fs ds) (xat-sl-ls abs (cat rel "/") (sys-readdir abs) nil nil)
-          (let ((more (cond
-                        (deep (xat-sl-prefix-all (cat rel "/") ds "" nil))
-                        ((equal rel "tools") (xat-sl-prefix-all "tools/" ds "cli" nil))
-                        (t nil))))
-            (xat-sl-walk root (xat-append-list more (cdr pend)) deep (xat-append-list fs acc))))))))
+          (xat-sl-walk root (xat-append-list (if deep (xat-sl-prefix-all (cat rel "/") ds nil) nil) (cdr pend)) deep
+                       (xat-append-list fs acc)))))))
 
-;; Discover every hand-written policy-scoped `.aln` file (src/, tools/ one level deep, lib/ recursively), sorted.
+;; Discover every hand-written policy-scoped `.aln` file (src/*.aln, then tools/** and lib/** at any depth, tools/cli
+;; included), sorted.
 (def xat-sl-discover (root) !fs-ro
-  (xat-sort-strs (xat-append-list (xat-sl-walk root (list "src" "tools") nil nil) (xat-sl-walk root (list "lib") t nil))))
+  (xat-sort-strs (xat-append-list (xat-sl-walk root (list "src") nil nil) (xat-sl-walk root (list "tools" "lib") t nil))))
 
 ;; Read each repo-relative path into a `(path . text)` pair, preserving order.
 (def- xat-sl-read-all (root rels acc) !fs-ro
@@ -2832,16 +2826,20 @@
     (xat-sl-read-all root (cdr rels) (cons (cons (car rels) (read-file (xat-path-join root (car rels)))) acc))))
 
 ;; Phase 0 size ratchet lint (docs/REFACTORING-PLAN.md sections 2.1 and 2.2): nil when every policy-scoped file and
-;; definition conforms to tools/size_ratchet.sexp (or the checkout has no ratchet), else a summary of the violations.
+;; definition conforms to tools/size_ratchet.sexp, else a summary of the violations. A missing ratchet fails closed in
+;; a checkout (the root has a Makefile) and skips only for an isolated scratch `--dir` root without one.
 (def xat-phase0-size-lint (root) !fs-ro
   (let ((rp (xat-path-join root "tools/size_ratchet.sexp")))
-    (if (not (xat-stat-exists rp))
-      nil
-      (let ((errs (xat-sl-errs (xat-sl-check (read-file rp) (xat-sl-read-all root (xat-sl-discover root) nil)))))
-        (if (null errs)
-          nil
-          (cat (str (xat-list-len errs)) " violation(s): " (string-join (xat-sl-take errs 8 nil) "; ")
-               (if (fx> (xat-list-len errs) 8) "; ..." "")))))))
+    (cond
+      ((xat-stat-exists rp)
+       (let ((errs (xat-sl-errs (xat-sl-check (read-file rp) (xat-sl-read-all root (xat-sl-discover root) nil)))))
+         (if (null errs)
+           nil
+           (cat (str (xat-list-len errs)) " violation(s): " (string-join (xat-sl-take errs 8 nil) "; ")
+                (if (fx> (xat-list-len errs) 8) "; ..." "")))))
+      ((xat-stat-exists (xat-path-join root "Makefile"))
+       (cat rp " is missing from a checkout (its root has a Makefile); restore it, the size lint fails closed"))
+      (t nil))))
 
 ;; Strip an optional `src/` prefix and `.aln` suffix from a module path, yielding its bare `xa_*` stem.
 (def- xat-ms-stem (p)
@@ -2854,39 +2852,53 @@
     (reverse acc)
     (xat-ms-stems (cdr ps) pfx (if (equal (car ps) "") acc (cons (cat pfx (xat-ms-stem (car ps))) acc)))))
 
-;; Split text on single spaces into non-empty words.
+;; Return the index of the first ASCII whitespace byte (space, tab, LF, VT, FF, CR) in s[i, n), or n.
+(def- xat-ms-word-end (s i n)
+  (cond
+    ((fx>= i n) n)
+    ((or (fx= (at s i) 32) (and (fx>= (at s i) 9) (fx<= (at s i) 13))) i)
+    (t (xat-ms-word-end s (fx+ i 1) n))))
+
+;; Split text on runs of ASCII whitespace into non-empty words.
 (def- xat-ms-words (s i n acc)
   (if (fx>= i n)
     (reverse acc)
-    (let* ((q (bytes-find-byte s i 32))
-           (e (if (or (fx< q 0) (fx> q n)) n q)))
+    (let ((e (xat-ms-word-end s i n)))
       (xat-ms-words s (fx+ e 1) n (if (fx> e i) (cons (sub s i e) acc) acc)))))
 
-;; Extract the ordered `COMPILER_MODULES` stems from the Makefile's single-line `$(addprefix src/xa_,...)`, or nil.
+;; Extract the ordered `COMPILER_MODULES` stems from the Makefile's single-line `$(addprefix src/xa_,...)` (on any
+;; line, names separated by any whitespace), or nil.
 (def- xat-ms-makefile-mods (txt)
   (let* ((pat "\nCOMPILER_MODULES := $(addprefix src/xa_,")
-         (p (string-find txt pat 0)))
+         (s (cat "\n" txt))
+         (p (string-find s pat 0)))
     (if (fx< p 0)
       nil
       (let* ((st (fx+ p (len pat)))
-             (en (bytes-find-byte txt st 41))
-             (nl (bytes-find-byte txt st 10)))
+             (en (bytes-find-byte s st 41))
+             (nl (bytes-find-byte s st 10)))
         (if (or (fx< en 0) (and (fx>= nl 0) (fx< nl en)))
           nil
-          (xat-ms-stems (xat-ms-words txt st en nil) "xa_" nil))))))
+          (xat-ms-stems (xat-ms-words s st en nil) "xa_" nil))))))
 
-;; Return the ordered module stems listed by the top-level `(def name ...)` in a source text, or nil when absent.
+;; Return the first top-level definition named name among scanned defs, or nil.
+(def- xat-ms-find-def (defs name)
+  (cond
+    ((null defs) nil)
+    ((and (equal (vec-ref (car defs) 0) "top") (equal (vec-ref (car defs) 1) name)) (car defs))
+    (t (xat-ms-find-def (cdr defs) name))))
+
+;; Return the ordered module stems listed by the top-level `(def name ...)` in a source text, found by the size lint's
+;; reader-compatible scanner (so line 1, any head case and any spacing qualify), or nil when absent.
 (def- xat-ms-def-mods (txt name)
-  (let ((p (string-find txt (cat "\n(def " name " ") 0)))
-    (if (fx< p 0)
-      nil
-      (let ((e (xat-sl-skip-from txt (fx+ p 2) (len txt) -1)))
-        (if (fx< e 0)
-          nil
-          (let ((r (xa-std-parse-lisp-try (sub txt (fx+ p 1) e))))
-            (if (eq (vec-ref r 0) 'ok)
-              (xat-ms-stems (reverse (xat-collect-strs (car (vec-ref r 1)) nil)) "" nil)
-              nil)))))))
+  (bind (defs err) (xat-sl-scan-defs txt)
+    (let ((d (if (null err) (xat-ms-find-def defs name) nil)))
+      (if (null d)
+        nil
+        (let ((r (xa-std-parse-lisp-try (sub txt (vec-ref d 2) (vec-ref d 3)))))
+          (if (eq (vec-ref r 0) 'ok)
+            (xat-ms-stems (reverse (xat-collect-strs (car (vec-ref r 1)) nil)) "" nil)
+            nil))))))
 
 ;; Describe the first ordered difference between two module lists, or nil when equal.
 (def- xat-ms-diff (a b k)
@@ -3104,6 +3116,14 @@
           "xat-sl-root mis-derived the checkout root")
         (if (equal (xat-ms-makefile-mods mk) (list "xa_ir_asm" "xa_obj_elf")) nil "Makefile COMPILER_MODULES parse")
         (if (equal (xat-ms-def-mods src "xx-mods") (list "xa_ir_asm" "xa_obj_elf")) nil "def module-list parse")
+        (if (equal (xat-ms-makefile-mods "COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln\tobj_elf.aln \t\r air.aln)\n")
+                   (list "xa_ir_asm" "xa_obj_elf" "xa_air"))
+          nil
+          "Makefile COMPILER_MODULES on line 1 with tab and CR separators")
+        (if (equal (xat-ms-def-mods "(DEF xx-mods\t()\n  (list \"xa_ir_asm\"))\n(def xx-mods-b () (list \"xa_b\"))\n" "xx-mods")
+                   (list "xa_ir_asm"))
+          nil
+          "line-1 upper-case def module-list parse")
         (if (null (xat-ms-diff (list "a" "b") (list "a" "b") 0)) nil "modlist diff false positive")
         (if (null (xat-ms-diff (list "a" "b") (list "b" "a") 0)) "modlist diff missed a reorder" nil)
         (if (null (xat-ms-diff (list "a" "b") (list "a") 0)) "modlist diff missed a dropped module" nil)
@@ -3227,9 +3247,12 @@
                                                 "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across "
                                                 (str (len sib-map)) " tool defuns ("
                                                 (str fcnt) " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, "
+                                                (if (xat-stat-exists (xat-path-join root "Makefile"))
+                                                  "module lists in sync + "
+                                                  "module lists skipped (no Makefile) + ")
                                                 (if (xat-stat-exists (xat-path-join root "tools/size_ratchet.sexp"))
-                                                  "module lists in sync + size ratchet OK ("
-                                                  "size ratchet skipped (no tools/size_ratchet.sexp) (")
+                                                  "size ratchet OK ("
+                                                  "size ratchet skipped (scratch --dir: no Makefile or tools/size_ratchet.sexp) (")
                                                 (str sl-ms) " ms)"))
                           nil)))))))))))))))))))
 

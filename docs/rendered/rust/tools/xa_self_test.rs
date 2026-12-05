@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 761 fns, 0 structs | 331 effectful]
+// [Alien pure view (rust) | 763 fns, 0 structs | 331 effectful]
 // effects: sys-exec=117, spawn=13, io=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4265,20 +4265,17 @@ fn xat_sl_ls(dir: Val, prefix: Val, ents: Val, files: Val, dirs: Val) -> Val {
     }
 }
 
-/// Prefix each name with `pfx`, skipping the name `skip`.
+/// Prefix each name with `pfx`.
 // local
-fn xat_sl_prefix_all(pfx: Val, names: Val, skip: Val, acc: Val) -> Val {
+fn xat_sl_prefix_all(pfx: Val, names: Val, acc: Val) -> Val {
     if names.is_none() {
         acc
-    } else if (head(names) == skip) {
-        xat_sl_prefix_all(pfx, tail(names), skip, acc)
     } else {
-        xat_sl_prefix_all(pfx, tail(names), skip, cons(concat(pfx, head(names)), acc))
+        xat_sl_prefix_all(pfx, tail(names), cons(concat(pfx, head(names)), acc))
     }
 }
 
-/// Collect `.aln` files of each pending repo-relative directory; deep walks recurse into subdirectories, and a top-level
-/// `tools` walk descends one level (except tools/cli, the macOS compiler entrypoint).
+/// Collect `.aln` files of each pending repo-relative directory, recursing into every subdirectory when deep.
 // local
 // !caps: !fs-ro
 fn xat_sl_walk(root: Val, pend: Val, deep: Val, acc: Val) -> Val {
@@ -4291,16 +4288,16 @@ fn xat_sl_walk(root: Val, pend: Val, deep: Val, acc: Val) -> Val {
             xat_sl_walk(root, tail(pend), deep, acc)
         } else {
             let (fs, ds) = xat_sl_ls(abs_2, concat(rel, "/"), sys_readdir(abs_2), None, None);
-            let more = (if al_truthy(deep) { xat_sl_prefix_all(concat(rel, "/"), ds, "", None) } else { (if (rel == "tools") { xat_sl_prefix_all("tools/", ds, "cli", None) } else { None }) });
-            xat_sl_walk(root, xat_append_list(more, tail(pend)), deep, xat_append_list(fs, acc))
+            xat_sl_walk(root, xat_append_list((if al_truthy(deep) { xat_sl_prefix_all(concat(rel, "/"), ds, None) } else { None }), tail(pend)), deep, xat_append_list(fs, acc))
         }
     }
 }
 
-/// Discover every hand-written policy-scoped `.aln` file (src/, tools/ one level deep, lib/ recursively), sorted.
+/// Discover every hand-written policy-scoped `.aln` file (src/*.aln, then tools/** and lib/** at any depth, tools/cli
+/// included), sorted.
 // !caps: !fs-ro
 pub fn xat_sl_discover(root: Val) -> Val {
-    xat_sort_strs(xat_append_list(xat_sl_walk(root, vec!["src", "tools"], None, None), xat_sl_walk(root, vec!["lib"], true, None)))
+    xat_sort_strs(xat_append_list(xat_sl_walk(root, vec!["src"], None, None), xat_sl_walk(root, vec!["tools", "lib"], true, None)))
 }
 
 /// Read each repo-relative path into a `(path . text)` pair, preserving order.
@@ -4315,19 +4312,22 @@ fn xat_sl_read_all(root: Val, rels: Val, acc: Val) -> Val {
 }
 
 /// Phase 0 size ratchet lint (docs/REFACTORING-PLAN.md sections 2.1 and 2.2): nil when every policy-scoped file and
-/// definition conforms to tools/size_ratchet.sexp (or the checkout has no ratchet), else a summary of the violations.
+/// definition conforms to tools/size_ratchet.sexp, else a summary of the violations. A missing ratchet fails closed in
+/// a checkout (the root has a Makefile) and skips only for an isolated scratch `--dir` root without one.
 // !caps: !fs-ro
 pub fn xat_phase0_size_lint(root: Val) -> Val {
     let rp = xat_path_join(root, "tools/size_ratchet.sexp");
-    if (!al_truthy(xat_stat_exists(rp))) {
-        None
-    } else {
+    if al_truthy(xat_stat_exists(rp)) {
         let errs = xat_sl_errs(xat_sl_check(read_file(rp), xat_sl_read_all(root, xat_sl_discover(root), None)));
         if errs.is_none() {
             None
         } else {
             concat(xat_list_len(errs).to_string(), " violation(s): ", string_join(xat_sl_take(errs, 8, None), "; "), (if (xat_list_len(errs) > 8) { "; ..." } else { "" }))
         }
+    } else if al_truthy(xat_stat_exists(xat_path_join(root, "Makefile"))) {
+        concat(rp, " is missing from a checkout (its root has a Makefile); restore it, the size lint fails closed")
+    } else {
+        None
     }
 }
 
@@ -4356,14 +4356,25 @@ fn xat_ms_stems(ps: Val, pfx: Val, acc: Val) -> Val {
     }
 }
 
-/// Split text on single spaces into non-empty words.
+/// Return the index of the first ASCII whitespace byte (space, tab, LF, VT, FF, CR) in s[i, n), or n.
+// local
+fn xat_ms_word_end(s: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        n
+    } else if ((al_at(s, i) == 32) || ((al_at(s, i) >= 9) && (al_at(s, i) <= 13))) {
+        i
+    } else {
+        xat_ms_word_end(s, al_wrap((i + 1)), n)
+    }
+}
+
+/// Split text on runs of ASCII whitespace into non-empty words.
 // local
 fn xat_ms_words(s: Val, i: Val, n: Val, acc: Val) -> Val {
     if (i >= n) {
         reverse(acc)
     } else {
-        let q = bytes_find_byte(s, i, 32);
-        let e = (if ((q < 0) || (q > n)) { n } else { q });
+        let e = xat_ms_word_end(s, i, n);
         xat_ms_words(s, al_wrap((e + 1)), n, if (e > i) {
             cons((&s[i..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
         } else {
@@ -4372,42 +4383,53 @@ fn xat_ms_words(s: Val, i: Val, n: Val, acc: Val) -> Val {
     }
 }
 
-/// Extract the ordered `COMPILER_MODULES` stems from the Makefile's single-line `$(addprefix src/xa_,...)`, or nil.
+/// Extract the ordered `COMPILER_MODULES` stems from the Makefile's single-line `$(addprefix src/xa_,...)` (on any
+/// line, names separated by any whitespace), or nil.
 // local
 fn xat_ms_makefile_mods(txt: Val) -> Val {
     let pat = "\nCOMPILER_MODULES := $(addprefix src/xa_,";
-    let p = string_find(txt, pat, 0);
+    let s = concat("\n", txt);
+    let p = string_find(s, pat, 0);
     if (p < 0) {
         None
     } else {
         let st = al_wrap((p + pat.len()));
-        let en = bytes_find_byte(txt, st, 41);
-        let nl = bytes_find_byte(txt, st, 10);
+        let en = bytes_find_byte(s, st, 41);
+        let nl = bytes_find_byte(s, st, 10);
         if ((en < 0) || ((nl >= 0) && (nl < en))) {
             None
         } else {
-            xat_ms_stems(xat_ms_words(txt, st, en, None), "xa_", None)
+            xat_ms_stems(xat_ms_words(s, st, en, None), "xa_", None)
         }
     }
 }
 
-/// Return the ordered module stems listed by the top-level `(def name ...)` in a source text, or nil when absent.
+/// Return the first top-level definition named name among scanned defs, or nil.
+// local
+fn xat_ms_find_def(defs: Val, name: Val) -> Val {
+    if defs.is_none() {
+        None
+    } else if ((head(defs)[0] == "top") && (head(defs)[1] == name)) {
+        head(defs)
+    } else {
+        xat_ms_find_def(tail(defs), name)
+    }
+}
+
+/// Return the ordered module stems listed by the top-level `(def name ...)` in a source text, found by the size lint's
+/// reader-compatible scanner (so line 1, any head case and any spacing qualify), or nil when absent.
 // local
 fn xat_ms_def_mods(txt: Val, name: Val) -> Val {
-    let p = string_find(txt, concat("\n(def ", name, " "), 0);
-    if (p < 0) {
+    let (defs, err) = xat_sl_scan_defs(txt);
+    let d = (if err.is_none() { xat_ms_find_def(defs, name) } else { None });
+    if d.is_none() {
         None
     } else {
-        let e = xat_sl_skip_from(txt, al_wrap((p + 2)), txt.len(), -1);
-        if (e < 0) {
-            None
+        let r = xa_std_parse_lisp_try((&txt[d[2]..d[3]] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        if al_eq(r[0], sym("ok")) {
+            xat_ms_stems(reverse(xat_collect_strs(head(r[1]), None)), "", None)
         } else {
-            let r = xa_std_parse_lisp_try((&txt[al_wrap((p + 1))..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-            if al_eq(r[0], sym("ok")) {
-                xat_ms_stems(reverse(xat_collect_strs(head(r[1]), None)), "", None)
-            } else {
-                None
-            }
+            None
         }
     }
 }
@@ -4682,6 +4704,16 @@ pub fn xat_phase0_size_lint_selfcheck() -> Val {
         } else {
             "def module-list parse"
         },
+        if (xat_ms_makefile_mods("COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln\tobj_elf.aln \t\r air.aln)\n") == vec!["xa_ir_asm", "xa_obj_elf", "xa_air"]) {
+            None
+        } else {
+            "Makefile COMPILER_MODULES on line 1 with tab and CR separators"
+        },
+        if (xat_ms_def_mods("(DEF xx-mods\t()\n  (list \"xa_ir_asm\"))\n(def xx-mods-b () (list \"xa_b\"))\n", "xx-mods") == vec!["xa_ir_asm"]) {
+            None
+        } else {
+            "line-1 upper-case def module-list parse"
+        },
         if (xat_ms_diff(vec!["a", "b"], vec!["a", "b"], 0)).is_none() {
             None
         } else {
@@ -4875,10 +4907,14 @@ pub fn xat_run_phase0(cfg: Val) -> Val {
                         concat("Phase 0 tools scan found only ", fcnt.to_string(), " tools/*.aln files (expected >= 8) in ", tools_dir)
                     } else {
                         print(
-                            concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", xat_list_len(xat_compiler_modules()).to_string(), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", if al_truthy(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp"))) {
-                                "module lists in sync + size ratchet OK ("
+                            concat("  [PASS] Phase 0 (", ms.to_string(), " ms): ", ndefs.to_string(), " defuns (", assembled.len().to_string(), " B), ", xat_list_len(xat_compiler_modules()).to_string(), "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across ", sib_map.len().to_string(), " tool defuns (", fcnt.to_string(), " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, ", if al_truthy(xat_stat_exists(xat_path_join(root, "Makefile"))) {
+                                "module lists in sync + "
                             } else {
-                                "size ratchet skipped (no tools/size_ratchet.sexp) ("
+                                "module lists skipped (no Makefile) + "
+                            }, if al_truthy(xat_stat_exists(xat_path_join(root, "tools/size_ratchet.sexp"))) {
+                                "size ratchet OK ("
+                            } else {
+                                "size ratchet skipped (scratch --dir: no Makefile or tools/size_ratchet.sexp) ("
                             }, sl_ms.to_string(), " ms)")
                         );
                         None
