@@ -94,7 +94,23 @@ static inline void rt_cpu_relax(void) {
  * while ours is still the current one, so no dangling handler survives a dlclose. */
 static _Thread_local sigjmp_buf g_rt_sigbus_jmp;
 static _Thread_local volatile sig_atomic_t g_rt_sigbus_armed = 0;
+
+/* What rt_sigbus_handler chains an unarmed fault to: the replaced handler and the flags that change how
+ * it is called. A record is immutable once published and never freed (one per distinct replaced
+ * disposition), and the handler reads only the record g_rt_sigbus_chain points at, so an install,
+ * uninstall or SA_RESETHAND retirement on another thread never shows it a torn (flags, function) pair. */
+typedef struct RtSigbusChain {
+    void (*handler)(int);                     /* SIG_DFL, SIG_IGN or a function */
+    void (*action)(int, siginfo_t *, void *); /* the same function, called when flags holds SA_SIGINFO */
+    int flags;                                /* the SA_SIGINFO and SA_RESETHAND bits of the replaced action */
+    struct RtSigbusChain *next;               /* every record made so far (g_rt_sigbus_chains) */
+} RtSigbusChain;
+static RtSigbusChain g_rt_sigbus_chain_dfl = {SIG_DFL, NULL, 0, NULL};
+static _Atomic(RtSigbusChain *) g_rt_sigbus_chain = &g_rt_sigbus_chain_dfl;
+_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "rt_sigbus_handler needs lock-free pointer atomics");
+/* The full replaced action (restored by rt_sigbus_uninstall) and the record list: only under g_rt_sigbus_mu. */
 static struct sigaction g_rt_sigbus_prev;
+static RtSigbusChain *g_rt_sigbus_chains = NULL;
 static _Atomic bool g_rt_sigbus_installed = false;
 static pthread_mutex_t g_rt_sigbus_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -103,18 +119,26 @@ static void rt_sigbus_handler(int sig, siginfo_t *info, void *uctx) {
         g_rt_sigbus_armed = 0;
         siglongjmp(g_rt_sigbus_jmp, 1);
     }
-    const struct sigaction *prev = &g_rt_sigbus_prev;
-    void (*h)(int) = prev->sa_handler;
-    if (h != SIG_DFL && h != SIG_IGN) {
-        if (prev->sa_flags & SA_SIGINFO) {
-            prev->sa_sigaction(sig, info, uctx);
+    RtSigbusChain *prev = atomic_load_explicit(&g_rt_sigbus_chain, memory_order_acquire);
+    for (;;) {
+        void (*h)(int) = prev->handler;
+        if (h == SIG_DFL || h == SIG_IGN) break;
+        /* The kernel resets a one-shot (SA_RESETHAND) handler to SIG_DFL on delivery: only the thread that
+         * retires its record calls it, and later unarmed faults take the default action. */
+        if ((prev->flags & SA_RESETHAND) &&
+            !atomic_compare_exchange_strong_explicit(&g_rt_sigbus_chain, &prev, &g_rt_sigbus_chain_dfl,
+                                                     memory_order_acq_rel, memory_order_acquire)) {
+            continue; /* prev now holds the record that replaced it */
+        }
+        if (prev->flags & SA_SIGINFO) {
+            prev->action(sig, info, uctx);
         } else {
             h(sig);
         }
         return;
     }
     bool sent = info == NULL || info->si_code <= 0; /* kill/raise/sigqueue, not a memory fault */
-    if (h == SIG_IGN && sent) return;
+    if (prev->handler == SIG_IGN && sent) return;
     /* Default action (a hardware fault cannot be ignored): reinstate SIG_DFL, then a faulting access
      * re-executes and dies with its real siginfo, and a sent signal is re-raised (it stays pending
      * until this handler returns). */
@@ -126,37 +150,68 @@ static void rt_sigbus_handler(int sig, siginfo_t *info, void *uctx) {
     if (sent) (void)raise(sig);
 }
 
+/* Returns the immutable chain record for the action sa (made on first sight), or NULL when out of memory.
+ * Our own handler (another install of this code) is never chained to. Caller holds g_rt_sigbus_mu. */
+static inline RtSigbusChain *rt_sigbus_chain_for(const struct sigaction *sa) {
+    void (*h)(int) = sa->sa_handler;
+    int flags = sa->sa_flags & (SA_SIGINFO | SA_RESETHAND);
+    if (h == SIG_DFL || ((flags & SA_SIGINFO) && sa->sa_sigaction == rt_sigbus_handler)) {
+        return &g_rt_sigbus_chain_dfl;
+    }
+    for (RtSigbusChain *c = g_rt_sigbus_chains; c != NULL; c = c->next) {
+        if (c->handler == h && c->flags == flags) return c;
+    }
+    RtSigbusChain *c = (RtSigbusChain *)calloc(1, sizeof(RtSigbusChain));
+    if (c == NULL) return NULL;
+    c->handler = h;
+    c->action = sa->sa_sigaction;
+    c->flags = flags;
+    c->next = g_rt_sigbus_chains;
+    g_rt_sigbus_chains = c;
+    return c;
+}
+
 static inline void rt_sigbus_init(void) {
     if (atomic_load_explicit(&g_rt_sigbus_installed, memory_order_acquire)) return;
     pthread_mutex_lock(&g_rt_sigbus_mu);
     if (!atomic_load_explicit(&g_rt_sigbus_installed, memory_order_relaxed)) {
-        /* Publish the handler being replaced before ours can run, then record what sigaction
-         * actually replaced (another thread may have changed it in between). */
+        /* Publish the record of the handler being replaced before ours can run; when sigaction replaced
+         * a different one (another thread changed it in between), publish that one instead. */
         struct sigaction cur;
-        if (sigaction(SIGBUS, NULL, &cur) == 0) g_rt_sigbus_prev = cur;
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_sigaction = rt_sigbus_handler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-        if (sigaction(SIGBUS, &sa, &cur) == 0) {
-            g_rt_sigbus_prev = cur;
-            atomic_store_explicit(&g_rt_sigbus_installed, true, memory_order_release);
+        RtSigbusChain *c = sigaction(SIGBUS, NULL, &cur) == 0 ? rt_sigbus_chain_for(&cur) : NULL;
+        if (c != NULL) {
+            atomic_store_explicit(&g_rt_sigbus_chain, c, memory_order_release);
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_sigaction = rt_sigbus_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+            if (sigaction(SIGBUS, &sa, &cur) == 0) {
+                RtSigbusChain *c2 = rt_sigbus_chain_for(&cur);
+                if (c2 != NULL && c2 != c) atomic_store_explicit(&g_rt_sigbus_chain, c2, memory_order_release);
+                g_rt_sigbus_prev = cur;
+                atomic_store_explicit(&g_rt_sigbus_installed, true, memory_order_release);
+            }
         }
     }
     pthread_mutex_unlock(&g_rt_sigbus_mu);
 }
 
-/* Restores the handler rt_sigbus_init replaced when ours is still the current one. Returns false
- * when ours stays installed because a later handler replaced it (that handler may chain to ours,
- * so our code must stay mapped). Callers must have quiesced every guarded access. */
+/* Restores the handler rt_sigbus_init replaced when ours is still the current one (SIG_DFL when that
+ * was a one-shot handler that already ran). Returns false when ours stays installed because a later
+ * handler replaced it (that handler may chain to ours, so our code must stay mapped). Callers must
+ * have quiesced every guarded access. */
 static inline bool rt_sigbus_uninstall(void) {
     bool removed = true;
     pthread_mutex_lock(&g_rt_sigbus_mu);
     if (atomic_load_explicit(&g_rt_sigbus_installed, memory_order_relaxed)) {
-        struct sigaction cur;
+        struct sigaction cur, dfl;
+        memset(&dfl, 0, sizeof(dfl));
+        dfl.sa_handler = SIG_DFL;
+        sigemptyset(&dfl.sa_mask);
+        bool spent = atomic_load_explicit(&g_rt_sigbus_chain, memory_order_acquire) == &g_rt_sigbus_chain_dfl;
         if (sigaction(SIGBUS, NULL, &cur) == 0 && (cur.sa_flags & SA_SIGINFO) &&
-            cur.sa_sigaction == rt_sigbus_handler && sigaction(SIGBUS, &g_rt_sigbus_prev, NULL) == 0) {
+            cur.sa_sigaction == rt_sigbus_handler && sigaction(SIGBUS, spent ? &dfl : &g_rt_sigbus_prev, NULL) == 0) {
             atomic_store_explicit(&g_rt_sigbus_installed, false, memory_order_release);
         } else {
             removed = false;
@@ -309,6 +364,10 @@ typedef struct {
     CUresult (*cuMemGetInfo_v2)(size_t *, size_t *);
     /* Optional: lets the in-process library restore a caller thread's own context after a call. */
     CUresult (*cuCtxGetCurrent)(CUcontext *);
+    /* The binding rt_cuda_init found on its thread before binding ctx (caller_ctx_known: the driver could
+     * report it); a failed init and the in-process library's create hand it back. */
+    CUcontext caller_ctx;
+    bool caller_ctx_known;
     /* Reusable per-session batch timing events */
     CUevent ev_start;
     CUevent ev_stop;

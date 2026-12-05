@@ -19,7 +19,10 @@
  *     view such as t.T, t[:, ::2] or t.expand(...) addresses strided storage that a flat read would
  *     misread or overrun. Wrap an exported descriptor with PyCapsule_New(mt, "dltensor", destructor)
  *     where the destructor calls mt->deleter(mt) while the capsule is still named "dltensor" (no consumer
- *     took it), so a capsule that is never consumed does not keep its buffer alive forever.
+ *     took it), so a capsule that is never consumed does not keep its buffer alive forever. In ctypes, keep
+ *     the CFUNCTYPE destructor object alive (a module-level global, never a local) for longer than every
+ *     capsule that may still be unconsumed: a capsule destroyed after that object is collected calls freed
+ *     trampoline memory.
  *
  * Exported symbols use the alien_ml_ffi_ prefix: the Alien compiler reserves the rt_ C namespace for its
  * own runtime, so `(extern-c ...)` may not name rt_* symbols.
@@ -33,7 +36,10 @@
  *     destroy a later session.
  *   - Every entry point is serialized by one process-wide mutex, so any thread may call any function.
  *     The runtime's own worker pool still parallelizes each kernel. A CUDA session's context is bound on
- *     the calling thread for the duration of each call and the thread's previous binding is restored.
+ *     the calling thread for the duration of each call and the thread's previous binding is restored,
+ *     including by alien_ml_ffi_create (also when it fails) and alien_ml_ffi_destroy (also when that binding
+ *     was the session's own primary context, as long as the host still retains it); alien_ml_ffi_stats
+ *     touches no driver state.
  *     Buffers a caller passes in (outputs, scratch) belong to that call: concurrent callers sharing one
  *     session must not share them (alien_ml_ffi_scratch_cas gates reusable scratch without blocking).
  *   - fork(): a child inherits none of the runtime's worker threads, so it abandons the inherited runtime:

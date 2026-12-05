@@ -60,9 +60,11 @@ static size_t g_ffi_line_cap = 0;
 /* Internal request/response buffers of the typed helpers. */
 static char *g_ffi_req = NULL;
 static char *g_ffi_resp = NULL;
-/* The calling thread's own CUDA context while a call runs with the session context bound; restored by
- * ffi_leave (only set when the driver could report it). */
+/* The calling thread's own CUDA binding as the current call found it (g_ffi_prev_known: the driver could
+ * report it), and whether ffi_bind_cuda replaced it with the session context (ffi_leave then restores it;
+ * alien_ml_ffi_destroy restores it either way). */
 static CUcontext g_ffi_prev_ctx = NULL;
+static bool g_ffi_prev_known = false;
 static bool g_ffi_ctx_swapped = false;
 /* Process-wide count of DLPack descriptors whose deleter has not run yet. */
 static _Atomic int64_t g_ffi_dl_live = 0;
@@ -119,6 +121,7 @@ static void ffi_atfork_parent(void) {
 /* pthread_atfork child: abandons the inherited runtime (see above). The runtime's own compiler child,
  * forked from inside a call, only execs or _exits and is left untouched. */
 static void ffi_atfork_child(void) {
+    static const pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
     if (g_ffi_in_call) return;
     if (g_ffi_fork_held) {
         g_ffi_fork_held = false;
@@ -127,13 +130,22 @@ static void ffi_atfork_child(void) {
         /* Another thread held the mutex when this thread's prepare ran (inside a call, or across its own
          * concurrent fork()) and does not exist here: reset it, and refuse every later create because a call
          * may have left the state half-updated. */
-        static const pthread_mutex_t fresh = PTHREAD_MUTEX_INITIALIZER;
         memcpy(&g_ffi_mu, &fresh, sizeof(fresh));
         g_ffi_fork_state = FFI_FORK_UNUSABLE;
         g_ffi_line = NULL;
         g_ffi_line_cap = 0;
     }
+    /* g_rt_sigbus_mu (rt_common.h) is taken by guarded-access setup inside calls and by destroy and unload.
+     * A holder that does not exist here would deadlock the child's exit-time ffi_library_fini, so reset it
+     * and treat the possibly half-updated SIGBUS state like an interrupted call. */
+    if (pthread_mutex_trylock(&g_rt_sigbus_mu) == 0) {
+        pthread_mutex_unlock(&g_rt_sigbus_mu);
+    } else {
+        memcpy(&g_rt_sigbus_mu, &fresh, sizeof(fresh));
+        g_ffi_fork_state = FFI_FORK_UNUSABLE;
+    }
     g_ffi_ctx_swapped = false; /* the forking call's CUDA binding state does not carry into the child */
+    g_ffi_prev_known = false;
     g_ffi_prev_ctx = NULL;
     if (g_ffi_live != NULL) {
         if (g_ffi_fork_state == FFI_FORK_NONE) g_ffi_fork_state = FFI_FORK_ABANDONED;
@@ -188,30 +200,37 @@ static void ffi_pin_library(void) {
 /* Binds the session's CUDA context on the calling thread for the duration of one call (the runtime made
  * it current only on the thread that created the session), remembering the thread's own binding. */
 static int32_t ffi_bind_cuda(RtState *st) {
+    g_ffi_prev_known = false;
+    g_ffi_prev_ctx = NULL;
+    g_ffi_ctx_swapped = false;
     if (!st->is_cuda || !st->cu.loaded || !st->cu.ctx || !st->cu.cuCtxSetCurrent) return RT_FFI_OK;
     CUcontext cur = NULL;
     bool known = st->cu.cuCtxGetCurrent && st->cu.cuCtxGetCurrent(&cur) == CUDA_SUCCESS;
+    g_ffi_prev_known = known;
+    g_ffi_prev_ctx = known ? cur : NULL;
     if (known && cur == st->cu.ctx) return RT_FFI_OK;
     if (st->cu.cuCtxSetCurrent(st->cu.ctx) != CUDA_SUCCESS) {
         return ffi_fail(RT_FFI_E_CUDA, "ERR_CUDA cuCtxSetCurrent failed for the session context");
     }
     g_ffi_ctx_swapped = known;
-    g_ffi_prev_ctx = cur;
     return RT_FFI_OK;
 }
 
 /* Rebinds the context the calling thread had before ffi_bind_cuda (st may be NULL once destroyed). */
 static void ffi_unbind_cuda(RtState *st) {
-    if (!g_ffi_ctx_swapped) return;
-    if (st != NULL && st->cu.loaded && st->cu.cuCtxSetCurrent) (void)st->cu.cuCtxSetCurrent(g_ffi_prev_ctx);
+    if (g_ffi_ctx_swapped && st != NULL && st->cu.loaded && st->cu.cuCtxSetCurrent) {
+        (void)st->cu.cuCtxSetCurrent(g_ffi_prev_ctx);
+    }
     g_ffi_ctx_swapped = false;
+    g_ffi_prev_known = false;
     g_ffi_prev_ctx = NULL;
 }
 
 /* Locks the runtime and checks that handle names the live, open session; returns RT_FFI_OK with the lock
- * held, the session in *out, its CUDA context bound on this thread, and finished DLPack device buffers
- * returned to the pool. */
-static int32_t ffi_enter(RtFfiState *handle, bool allow_closed, RtState **out) {
+ * held and the session in *out. With cuda, the session's CUDA context is bound on this thread and finished
+ * DLPack device buffers go back to the pool (only once the bind succeeded: device memory is never freed in
+ * a foreign context); without it the call touches no driver state at all. */
+static int32_t ffi_enter_ex(RtFfiState *handle, bool allow_closed, bool cuda, RtState **out) {
     g_ffi_err[0] = '\0';
     ffi_lock();
     if (handle == NULL || g_ffi_live == NULL || handle != g_ffi_handle) {
@@ -223,15 +242,20 @@ static int32_t ffi_enter(RtFfiState *handle, bool allow_closed, RtState **out) {
         return ffi_fail(RT_FFI_E_CLOSED, "ERR_CLOSED session was shut down");
     }
     RtState *st = g_ffi_live;
-    int32_t rc = ffi_bind_cuda(st);
+    int32_t rc = cuda ? ffi_bind_cuda(st) : RT_FFI_OK;
     if (rc != RT_FFI_OK && !allow_closed) {
         ffi_unlock();
         return rc;
     }
     g_ffi_err[0] = '\0';
-    if (st->dl_zombies != NULL) rt_dl_zombies_reap(st);
+    if (cuda && rc == RT_FFI_OK && st->dl_zombies != NULL) rt_dl_zombies_reap(st);
     *out = st;
     return RT_FFI_OK;
+}
+
+/* ffi_enter_ex for an entry point that runs runtime work (the session context bound). */
+static int32_t ffi_enter(RtFfiState *handle, bool allow_closed, RtState **out) {
+    return ffi_enter_ex(handle, allow_closed, true, out);
 }
 
 /* Unlocks and returns rc, so call sites read `return ffi_leave(rc);`. A failed call ends an open CUDA
@@ -434,6 +458,62 @@ static void ffi_fork_drop_inherited(void) {
     }
 }
 
+/* The CUDA driver kept mapped across rt_cuda_shutdown (which unbinds the session context and closes the
+ * session's driver handle), so a thread's own binding can be given back afterwards. */
+typedef struct {
+    void *dl;                                            /* our own reference to the driver library */
+    CUresult (*set)(CUcontext);                          /* cuCtxSetCurrent */
+    CUresult (*state)(CUdevice, unsigned int *, int *); /* optional cuDevicePrimaryCtxGetState */
+    CUcontext session_ctx;                               /* the session's primary context */
+    CUdevice dev;
+} FfiCudaKeep;
+
+/* Takes the driver reference for st's CUDA backend (an empty keep for a CPU session or when the driver
+ * library cannot be named). */
+static FfiCudaKeep ffi_cuda_keep(const RtState *st) {
+    FfiCudaKeep k;
+    memset(&k, 0, sizeof(k));
+    if (!st->is_cuda || !st->cu.loaded || st->cu.cuCtxSetCurrent == NULL) return k;
+    void *sym = NULL;
+    Dl_info info;
+    memcpy(&sym, &st->cu.cuCtxSetCurrent, sizeof(sym));
+    if (dladdr(sym, &info) != 0 && info.dli_fname != NULL) k.dl = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD);
+    if (k.dl == NULL) return k;
+    k.set = st->cu.cuCtxSetCurrent;
+    void *gs = dlsym(k.dl, "cuDevicePrimaryCtxGetState");
+    memcpy(&k.state, &gs, sizeof(gs));
+    k.session_ctx = st->cu.ctx;
+    k.dev = st->cu.dev;
+    return k;
+}
+
+/* After the session's CUDA teardown, binds ctx (the calling thread's own binding, when known) again and
+ * drops the driver reference. The session's primary context is bound again only while something else
+ * still keeps it active (the host retains it); otherwise, or when binding fails, NULL is left bound. */
+static void ffi_cuda_rebind(FfiCudaKeep *k, bool known, CUcontext ctx) {
+    if (k->dl == NULL) return;
+    if (known && k->set != NULL) {
+        CUcontext target = ctx;
+        if (target != NULL && target == k->session_ctx && k->state != NULL) {
+            unsigned int flags = 0;
+            int active = 0;
+            if (k->state(k->dev, &flags, &active) == CUDA_SUCCESS && !active) target = NULL;
+        }
+        if (k->set(target) != CUDA_SUCCESS && target != NULL) (void)k->set(NULL);
+    }
+    dlclose(k->dl);
+    k->dl = NULL;
+}
+
+/* Undoes a CUDA init whose create failed later, handing the creating thread its own binding back. */
+static void ffi_cuda_abort_init(RtState *st) {
+    FfiCudaKeep k = ffi_cuda_keep(st);
+    bool known = st->cu.caller_ctx_known;
+    CUcontext ctx = st->cu.caller_ctx;
+    rt_cuda_shutdown(st);
+    ffi_cuda_rebind(&k, known, ctx);
+}
+
 RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads) {
     g_ffi_err[0] = '\0';
     const char *be = backend ? backend : "auto";
@@ -448,6 +528,12 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
     if (g_ffi_live != NULL) {
         ffi_unlock();
         ffi_fail(RT_FFI_E_BUSY, "ERR_BUSY an in-process runtime is already live in this process");
+        return NULL;
+    }
+    if (g_ffi_next_session_id >= (UINT64_C(1) << 62)) {
+        /* Session ids stay below 2^62, so ids never wrap to 0 and sid << 1 in a handle never drops a bit. */
+        ffi_unlock();
+        ffi_fail(RT_FFI_E_INIT, "ERR_INIT in-process session ids are exhausted in this process");
         return NULL;
     }
     if (g_ffi_fork_state == FFI_FORK_UNUSABLE) {
@@ -507,10 +593,10 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
         if (!cpu && !rt_cuda_init(st, cuda || device_set, device_id, errbuf, sizeof(errbuf))) {
             rc = ffi_fail(RT_FFI_E_INIT, "ERR_INIT cuda init failed: %s", errbuf);
         } else if (!rt_setup_cache_dir(st, errbuf, sizeof(errbuf))) {
-            rt_cuda_shutdown(st);
+            ffi_cuda_abort_init(st);
             rc = ffi_fail(RT_FFI_E_INIT, "ERR_INIT cache dir failed: %s", errbuf);
         } else if (!rt_create_session_dir(st, errbuf, sizeof(errbuf))) {
-            rt_cuda_shutdown(st);
+            ffi_cuda_abort_init(st);
             rc = ffi_fail(RT_FFI_E_INIT, "ERR_INIT session dir failed: %s", errbuf);
         }
     }
@@ -526,6 +612,11 @@ RT_FFI_API RtFfiState *alien_ml_ffi_create(const char *backend, int32_t threads)
          * cached budget caps it without touching the process environment. */
         int budget = rt_pool_cpu_budget(&st->pool);
         st->pool.cpu_budget = threads < budget ? threads : budget;
+    }
+    /* rt_cuda_init bound the session context on this thread; every call binds it again, so the creating
+     * thread gets its own binding back. */
+    if (st->is_cuda && st->cu.loaded && st->cu.caller_ctx_known && st->cu.caller_ctx != st->cu.ctx) {
+        (void)st->cu.cuCtxSetCurrent(st->cu.caller_ctx);
     }
     g_ffi_req = req;
     g_ffi_resp = resp;
@@ -544,26 +635,19 @@ RT_FFI_API int32_t alien_ml_ffi_destroy(RtFfiState *handle) {
     int32_t rc = ffi_enter(handle, true, &st);
     if (rc != RT_FFI_OK) return rc;
     (void)rt_cgraph_abort_capture(st); /* a departed client cannot finish its capture, as in main() */
-    /* rt_cleanup_all closes the session's driver handle; a reference of our own keeps the driver mapped so
-     * the caller thread's previous context can still be rebound afterwards. */
-    void *drv = NULL;
-    CUresult (*set_ctx)(CUcontext) = NULL;
-    if (g_ffi_ctx_swapped) {
-        void *sym = NULL;
-        Dl_info info;
-        memcpy(&sym, &st->cu.cuCtxSetCurrent, sizeof(sym));
-        if (sym != NULL && dladdr(sym, &info) != 0 && info.dli_fname != NULL) {
-            drv = dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD);
-        }
-        if (drv != NULL) set_ctx = st->cu.cuCtxSetCurrent;
-    }
+    /* rt_cleanup_all unbinds the session context (leaving NULL) and closes the session's driver handle. The
+     * calling thread gets the binding it had on entry back, also when that was the session's own primary
+     * context and the host still holds it (PyTorch on the same GPU). */
+    bool prev_known = g_ffi_prev_known;
+    CUcontext prev_ctx = g_ffi_prev_ctx;
+    FfiCudaKeep keep;
+    memset(&keep, 0, sizeof(keep));
+    if (prev_known) keep = ffi_cuda_keep(st);
     rt_cleanup_all(st, -1, -1);
-    if (g_ffi_ctx_swapped) {
-        if (set_ctx != NULL) (void)set_ctx(g_ffi_prev_ctx);
-        if (drv != NULL) dlclose(drv);
-        g_ffi_ctx_swapped = false;
-        g_ffi_prev_ctx = NULL;
-    }
+    ffi_cuda_rebind(&keep, prev_known, prev_ctx);
+    g_ffi_ctx_swapped = false;
+    g_ffi_prev_known = false;
+    g_ffi_prev_ctx = NULL;
     g_wire_st = NULL;
     g_ffi_live = NULL;
     g_ffi_handle = NULL;
@@ -1083,7 +1167,7 @@ RT_FFI_API int32_t alien_ml_ffi_free(RtFfiState *handle, uint64_t h) {
 RT_FFI_API int32_t alien_ml_ffi_stats(RtFfiState *handle, int64_t *active_handles, int64_t *active_bytes,
                                 int64_t *active_blobs) {
     RtState *st = NULL;
-    int32_t rc = ffi_enter(handle, true, &st);
+    int32_t rc = ffi_enter_ex(handle, true, false, &st); /* reads three counters: no CUDA binding or frees */
     if (rc != RT_FFI_OK) return rc;
     if (active_handles) *active_handles = st->active_handles;
     if (active_bytes) *active_bytes = (int64_t)st->active_bytes;
@@ -1225,6 +1309,7 @@ RT_FFI_API int32_t alien_ml_ffi_qgemm_step(RtFfiState *handle, const char *mode,
 /* dlclose (or exit) with no live session: hand SIGBUS back to the handler we replaced, so no handler
  * points into unmapped code. A live session (exit with work outstanding) keeps it for its guarded reads. */
 __attribute__((destructor)) static void ffi_library_fini(void) {
+    if (g_ffi_fork_state == FFI_FORK_UNUSABLE) return; /* a fork() child whose SIGBUS state may be half-updated */
     if (pthread_mutex_trylock(&g_ffi_mu) != 0) return;
     bool live = g_ffi_live != NULL;
     pthread_mutex_unlock(&g_ffi_mu);
@@ -1242,8 +1327,10 @@ __attribute__((destructor)) static void ffi_library_fini(void) {
  * every typed helper, protocol and error paths, concurrent callers, active_handles == 0, and the
  * hardening regressions: DLPack exports outliving FREE / EPOCH_POP / donation / destroy (H1), SHM_*
  * refusal however the request id is spelled (M1), destroyed handles never driving a later session (M2),
- * SA_SIGINFO SIGBUS chaining and uninstall (M3), and, against a CUDA driver mock that tracks the current
- * context per thread, context binding for calls from any thread (M5) and device-buffer pins.
+ * SA_SIGINFO SIGBUS chaining and uninstall (M3: also racing a re-install, one-shot host handlers, and fork()
+ * children leaving through exit() while another thread held the guard lock), and, against a CUDA driver
+ * mock that tracks the current context per thread, context binding for calls from any thread and around
+ * create and destroy (M5) and device-buffer pins.
  *   rt_ffi_selftest                    run every in-process check
  *   rt_ffi_selftest --dlopen <lib.so>  run the SIGBUS chaining / dlclose check against a built library
  * With ALIEN_ML_FFI_SELFTEST_CUDA=1 (plus ALIEN_ML_ALLOW_MOCK=1 and ALIEN_ML_CUDA_LIB pointing at the
@@ -2065,6 +2152,209 @@ static void st_sigbus(void) {
     sigaction(SIGBUS, &saved, NULL);
 }
 
+/* ---------------------------------------------------------------------------
+ * M3 follow-ups: install/uninstall racing chained faults, one-shot host handlers, fork() children
+ * --------------------------------------------------------------------------- */
+
+static volatile sig_atomic_t g_st_race_hits = 0;
+
+/* Host SA_SIGINFO handler of the race probe: counts deliveries (raise() runs it on the raising thread). */
+static void st_race_host_handler(int sig, siginfo_t *si, void *uc) {
+    (void)sig;
+    (void)si;
+    (void)uc;
+    g_st_race_hits = g_st_race_hits + 1;
+}
+
+typedef struct {
+    _Atomic bool stop;
+    _Atomic long cycles;
+} StRaceCtl;
+
+/* Installs and uninstalls the runtime guard in a tight loop while the main thread raises SIGBUS. */
+static void *st_race_toggler(void *arg) {
+    StRaceCtl *c = (StRaceCtl *)arg;
+    while (!atomic_load(&c->stop)) {
+        rt_sigbus_init();
+        (void)rt_sigbus_uninstall();
+        atomic_fetch_add(&c->cycles, 1);
+    }
+    return NULL;
+}
+
+/* An unarmed SIGBUS chained while another thread re-installs the guard reads one consistent record of the
+ * host handler (TSan reports any unsynchronized access) and reaches the host handler exactly once. */
+static void st_sigbus_race(void) {
+    struct sigaction host, saved, cur;
+    memset(&host, 0, sizeof(host));
+    host.sa_sigaction = st_race_host_handler;
+    host.sa_flags = SA_SIGINFO;
+    sigemptyset(&host.sa_mask);
+    sigaction(SIGBUS, &host, &saved);
+#if defined(RT_HAS_TSAN) || defined(RT_HAS_ASAN)
+    const int raises = 4000;
+#else
+    const int raises = 40000;
+#endif
+    StRaceCtl ctl;
+    atomic_init(&ctl.stop, false);
+    atomic_init(&ctl.cycles, 0);
+    g_st_race_hits = 0;
+    pthread_t t;
+    pthread_create(&t, NULL, st_race_toggler, &ctl);
+    for (int spin = 0; spin < 1000000 && atomic_load(&ctl.cycles) == 0; ++spin) sched_yield();
+    for (int i = 0; i < raises; ++i) raise(SIGBUS);
+    atomic_store(&ctl.stop, true);
+    pthread_join(t, NULL);
+    st_check(g_st_race_hits == raises && atomic_load(&ctl.cycles) > 0,
+             "M3 every SIGBUS raised while another thread installs and uninstalls the guard reaches the host once");
+    sigaction(SIGBUS, NULL, &cur);
+    st_check((cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction == st_race_host_handler,
+             "M3 the host handler is current again after the install/uninstall race");
+    sigaction(SIGBUS, &saved, NULL);
+}
+
+static volatile sig_atomic_t g_st_oneshot_hits = 0;
+
+/* One-shot (SA_RESETHAND) host handler. */
+static void st_oneshot_handler(int sig, siginfo_t *si, void *uc) {
+    (void)sig;
+    (void)si;
+    (void)uc;
+    g_st_oneshot_hits = g_st_oneshot_hits + 1;
+}
+
+/* In a fork() child: installs the one-shot host handler, the runtime guard over it, and raises once;
+ * returns 0 when the host handler ran exactly once. */
+static int st_oneshot_child_setup(void) {
+    alarm(20);
+    (void)rt_sigbus_uninstall();
+    struct sigaction host;
+    memset(&host, 0, sizeof(host));
+    host.sa_sigaction = st_oneshot_handler;
+    host.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&host.sa_mask);
+    if (sigaction(SIGBUS, &host, NULL) != 0) return 2;
+    rt_sigbus_init();
+    raise(SIGBUS);
+    return g_st_oneshot_hits == 1 ? 0 : 3;
+}
+
+/* Waits for a child, retrying on EINTR; returns its wait status (0 for a failed fork). */
+static int st_wait_child(pid_t pid) {
+    int status = 0;
+    if (pid <= 0) return 0x7f00;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 0x7f00;
+    }
+    return status;
+}
+
+/* Chaining honors SA_RESETHAND: the host's one-shot handler runs once, the next unarmed SIGBUS takes the
+ * default action, and uninstall then restores SIG_DFL instead of the spent handler. */
+static void st_sigbus_resethand(void) {
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        int rc = st_oneshot_child_setup();
+        if (rc != 0) _exit(rc);
+        raise(SIGBUS); /* default action: the child dies with SIGBUS here */
+        _exit(4);
+    }
+    int status = st_wait_child(pid);
+    bool died = WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS;
+#if defined(RT_HAS_ASAN) || defined(RT_HAS_TSAN)
+    /* A sanitizer may report the default-action SIGBUS itself and exit non-zero instead. */
+    died = died || (WIFEXITED(status) && WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 2 &&
+                    WEXITSTATUS(status) != 3 && WEXITSTATUS(status) != 4 && WEXITSTATUS(status) != 0x7f);
+#endif
+    st_check(died, "M3 a one-shot (SA_RESETHAND) host handler runs once, then an unarmed SIGBUS takes the default action");
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        int rc = st_oneshot_child_setup();
+        if (rc != 0) _exit(rc);
+        if (!rt_sigbus_uninstall()) _exit(5);
+        struct sigaction cur;
+        if (sigaction(SIGBUS, NULL, &cur) != 0) _exit(6);
+        _exit(cur.sa_handler == SIG_DFL ? 0 : 7);
+    }
+    status = st_wait_child(pid);
+    st_check(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+             "M3 uninstall after the one-shot handler ran restores SIG_DFL, not the spent handler");
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int state; /* 0 starting, 1 holding the locks, 2 told to release them */
+    bool in_call;
+} StHold;
+
+/* Holds g_rt_sigbus_mu (and with in_call the entry mutex too, as a running call does) until told to stop. */
+static void *st_hold_locks(void *arg) {
+    StHold *h = (StHold *)arg;
+    if (h->in_call) ffi_lock();
+    pthread_mutex_lock(&g_rt_sigbus_mu);
+    pthread_mutex_lock(&h->mu);
+    h->state = 1;
+    pthread_cond_broadcast(&h->cv);
+    while (h->state != 2) pthread_cond_wait(&h->cv, &h->mu);
+    pthread_mutex_unlock(&h->mu);
+    pthread_mutex_unlock(&g_rt_sigbus_mu);
+    if (h->in_call) ffi_unlock();
+    return NULL;
+}
+
+/* A fork() child taken while another thread held the SIGBUS guard lock (optionally inside a call) leaves
+ * through exit(), which runs ffi_library_fini, without deadlocking on the inherited locks. */
+static void st_fork_exit(bool in_call) {
+    (void)pthread_once(&g_ffi_atfork_once, ffi_atfork_register);
+    StHold h;
+    pthread_mutex_init(&h.mu, NULL);
+    pthread_cond_init(&h.cv, NULL);
+    h.state = 0;
+    h.in_call = in_call;
+    pthread_t t;
+    pthread_create(&t, NULL, st_hold_locks, &h);
+    pthread_mutex_lock(&h.mu);
+    while (h.state != 1) pthread_cond_wait(&h.cv, &h.mu);
+    pthread_mutex_unlock(&h.mu);
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        alarm(10);
+        exit(0); /* destructors run here */
+    }
+    int status = st_wait_child(pid);
+    pthread_mutex_lock(&h.mu);
+    h.state = 2;
+    pthread_cond_broadcast(&h.cv);
+    pthread_mutex_unlock(&h.mu);
+    pthread_join(t, NULL);
+    pthread_mutex_destroy(&h.mu);
+    pthread_cond_destroy(&h.cv);
+    char what[200];
+    snprintf(what, sizeof(what), "M3 a fork() child exits via exit() while another thread%s holds the SIGBUS guard lock (status 0x%x)",
+             in_call ? ", inside a call," : "", (unsigned)status);
+    st_check(WIFEXITED(status) && WEXITSTATUS(status) == 0, what);
+}
+
+/* Session ids stop below 2^62, so an id never wraps to 0 and a handle never loses a bit. */
+static void st_session_id_limit(void) {
+    uint64_t saved = g_ffi_next_session_id;
+    g_ffi_next_session_id = (UINT64_C(1) << 62) - 1;
+    RtFfiState *st = alien_ml_ffi_create("cpu", 1);
+    st_check(st != NULL && alien_ml_ffi_session_id(st) == (UINT64_C(1) << 62), "session id 2^62 is still usable");
+    if (st) alien_ml_ffi_destroy(st);
+    st = alien_ml_ffi_create("cpu", 1);
+    st_check(st == NULL && strstr(alien_ml_ffi_last_error(), "exhausted") != NULL,
+             "create refuses once session ids are exhausted (ids never wrap to 0)");
+    if (st) alien_ml_ffi_destroy(st);
+    g_ffi_next_session_id = saved;
+}
+
 typedef void *(*StCreateFn)(const char *, int32_t);
 typedef int32_t (*StDestroyFn)(void *);
 typedef int32_t (*StRpcFn)(void *, const char *, uint64_t, char *, uint64_t, uint64_t *);
@@ -2176,6 +2466,91 @@ static void *st_cuda_worker(void *arg) {
     return NULL;
 }
 
+typedef CUresult (*StRetainFn)(CUcontext *, CUdevice);
+typedef CUresult (*StReleaseFn)(CUdevice);
+typedef CUresult (*StStateFn)(CUdevice, unsigned int *, int *);
+
+/* M5 around the session's own lifetime: create and destroy give the calling thread its own binding back
+ * (also a failed create, and a shared primary context the host still retains), and alien_ml_ffi_stats
+ * never touches the driver. */
+static void st_cuda_ctx_lifecycle(void *drv, StCtxSetFn ctx_set, StCtxGetFn ctx_get, StShimCountFn unbound) {
+    CUcontext now = NULL;
+    CUcontext foreign = (CUcontext)(uintptr_t)0x9000u;
+    ctx_set(foreign);
+    RtFfiState *st = alien_ml_ffi_create("cuda", 2);
+    ctx_get(&now);
+    st_check(st != NULL && now == foreign, "M5 create(cuda) gives the creating thread its own context back");
+    if (st) {
+        enum { N = 1024 };
+        float src[N];
+        for (int i = 0; i < N; ++i) src[i] = 2.0f;
+        uint64_t h = 0;
+        RtDLManagedTensor *mt = NULL;
+        int64_t shp[1] = {N};
+        bool ok = alien_ml_ffi_upload_f32(st, src, N, &h) == RT_FFI_OK &&
+                  alien_ml_ffi_dlpack_export(st, h, 1, shp, &mt) == RT_FFI_OK && alien_ml_ffi_free(st, h) == RT_FFI_OK;
+        if (mt) mt->deleter(mt);
+        long base = unbound();
+        int64_t ah = -1;
+        ok = ok && alien_ml_ffi_stats(st, &ah, NULL, NULL) == RT_FFI_OK;
+        ctx_get(&now);
+        st_check(ok && st_dl().detached == 1 && unbound() == base && now == foreign,
+                 "M5 alien_ml_ffi_stats touches no driver state (a finished device block waits for the next call)");
+        char out[64];
+        uint64_t on = 0;
+        ok = alien_ml_ffi_rpc(st, "V1 1 PING", 9, out, sizeof(out), &on) == RT_FFI_OK;
+        ctx_get(&now);
+        st_check(ok && st_dl().detached == 0 && unbound() == base && now == foreign,
+                 "M5 the next call frees that block with the session context bound");
+        st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "M5 destroy");
+        ctx_get(&now);
+        st_check(now == foreign, "M5 destroy gives the calling thread its own context back");
+    }
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    char *xdg_saved = xdg ? strdup(xdg) : NULL;
+    setenv("XDG_CACHE_HOME", "/dev/null/impossible", 1);
+    ctx_set(foreign);
+    st = alien_ml_ffi_create("cuda", 2);
+    ctx_get(&now);
+    st_check(st == NULL && now == foreign, "M5 a create(cuda) failing after CUDA init gives the thread its own context back");
+    if (st) alien_ml_ffi_destroy(st);
+    if (xdg_saved) {
+        setenv("XDG_CACHE_HOME", xdg_saved, 1);
+        free(xdg_saved);
+    } else {
+        unsetenv("XDG_CACHE_HOME");
+    }
+    StRetainFn retain = NULL;
+    StReleaseFn release = NULL;
+    StStateFn state = NULL;
+    void *sym = dlsym(drv, "cuDevicePrimaryCtxRetain");
+    memcpy(&retain, &sym, sizeof(sym));
+    sym = dlsym(drv, "cuDevicePrimaryCtxRelease_v2");
+    memcpy(&release, &sym, sizeof(sym));
+    sym = dlsym(drv, "cuDevicePrimaryCtxGetState");
+    memcpy(&state, &sym, sizeof(sym));
+    CUcontext p0 = NULL;
+    st_check(retain && release && state && retain(&p0, 0) == CUDA_SUCCESS && p0 != NULL,
+             "M5 the mock tracks primary context retains");
+    if (p0 != NULL) {
+        ctx_set(p0);
+        st = alien_ml_ffi_create("cuda", 2);
+        uint64_t h = 0;
+        float four[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+        bool ok = st != NULL && alien_ml_ffi_upload_f32(st, four, 4, &h) == RT_FFI_OK && alien_ml_ffi_free(st, h) == RT_FFI_OK;
+        ok = ok && alien_ml_ffi_destroy(st) == RT_FFI_OK;
+        ctx_get(&now);
+        st_check(ok && now == p0, "M5 destroy keeps a host-retained shared primary context bound on the calling thread");
+        release(0);
+        ctx_set(p0);
+        st = alien_ml_ffi_create("cuda", 2);
+        ok = st != NULL && alien_ml_ffi_destroy(st) == RT_FFI_OK;
+        ctx_get(&now);
+        st_check(ok && now == NULL, "M5 destroy does not rebind a primary context that nothing keeps active");
+    }
+    ctx_set(NULL);
+}
+
 static void st_cuda_mock(void) {
     const char *lib = getenv("ALIEN_ML_CUDA_LIB");
     RtFfiState *st = alien_ml_ffi_create("cuda", 2);
@@ -2235,8 +2610,9 @@ static void st_cuda_mock(void) {
         for (int64_t i = 0; i < n; ++i) sum += (double)dev[i];
         st_check(sum == (double)n, "H1 the exported block keeps its data after FREE");
         mt->deleter(mt);
-        int64_t ah = -1;
-        alien_ml_ffi_stats(st, &ah, NULL, NULL); /* the next call reaps the finished block into the pool */
+        char pong[64];
+        uint64_t pn = 0;
+        (void)alien_ml_ffi_rpc(st, "V1 1 PING", 9, pong, sizeof(pong), &pn); /* the next call reaps the block */
         st_check(st_dl().detached == 0 && st_dl().live == 0, "H1 CUDA block returns to the pool after its deleter");
         alien_ml_ffi_free(st, h2);
     }
@@ -2256,6 +2632,7 @@ static void st_cuda_mock(void) {
                  "H1 the deleter frees the block after destroy with its context bound");
     }
     free(src);
+    st_cuda_ctx_lifecycle(drv, ctx_set, ctx_get, unbound);
     dlclose(drv);
 }
 
@@ -2306,7 +2683,12 @@ int main(int argc, char **argv) {
     st_dlpack_race();
     st_shm_verbs();
     st_aba();
+    st_session_id_limit();
     st_sigbus();
+    st_sigbus_race();
+    st_sigbus_resethand();
+    st_fork_exit(false);
+    st_fork_exit(true);
     const char *cuda = getenv("ALIEN_ML_FFI_SELFTEST_CUDA");
     if (cuda && strcmp(cuda, "1") == 0) {
         st_cuda_mock();

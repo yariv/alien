@@ -11,10 +11,13 @@
 ;;;      "[PASS] rt_ffi selftest". Besides accounting and concurrent callers, the self-test covers DLPack
 ;;;      exports outliving FREE / EPOCH_POP / PLAN_RUN and BATCH donation / destroy, SHM_* refusal for
 ;;;      any spelling of the request id, destroyed handles never reaching a later session, SA_SIGINFO
-;;;      SIGBUS chaining with uninstall on destroy, and (against ext/ml/mock_libcuda.c behind a shim that
-;;;      tracks the current context per thread) CUDA context binding for calls from any thread plus
-;;;      device-buffer pins. The -O3 self-test also dlopens the built library, faults, destroys and
-;;;      dlcloses it, then checks that a host SIGBUS still reaches the host's own handler.
+;;;      SIGBUS chaining with uninstall on destroy (also racing a re-install on another thread, one-shot
+;;;      SA_RESETHAND host handlers, and fork() children leaving through exit() while another thread
+;;;      held the guard lock), and (against ext/ml/mock_libcuda.c behind a shim that tracks the current
+;;;      context and primary-context retains) CUDA context binding for calls from any thread and around
+;;;      create (also a failed one) and destroy, plus device-buffer pins. The -O3 self-test also dlopens
+;;;      the built library, faults, destroys and dlcloses it, then checks that a host SIGBUS still
+;;;      reaches the host's own handler.
 ;;;   2. An Alien driver (lib/exp/ml/runtime_ffi.aln over `extern-c`, linked with --link-exe) runs the
 ;;;      same tensor/op/batch/plan/decode workload on the SHM daemon and in-process: every output must be
 ;;;      byte-identical, error replies must match byte for byte, and both sessions end at
@@ -867,14 +870,15 @@ sys.exit(1 if fails else 0)
 ;; and fails context-dependent calls made without the primary context bound (the self-test's M5 checks).
 (def- cuda-shim-src () -> str
   "/* Test-only CUDA driver shim over ext/ml/mock_libcuda.c (compiled with its context-dependent entry points
- * renamed to mock_impl_*): it tracks the current context per thread as the real driver does, and fails
- * those calls with CUDA_ERROR_INVALID_CONTEXT (201) unless the primary context is bound on the calling
- * thread, counting every such unbound call. */
+ * renamed to mock_impl_*): it tracks the current context per thread as the real driver does, fails those
+ * calls with CUDA_ERROR_INVALID_CONTEXT (201) unless the primary context is bound on the calling thread
+ * (counting every such unbound call), and counts primary context retains for cuDevicePrimaryCtxGetState. */
 #include <stddef.h>
 #include <stdint.h>
 #include <rt_device_abi.h>
 
 CUresult mock_impl_cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
+CUresult mock_impl_cuDevicePrimaryCtxRelease(CUdevice dev);
 CUresult mock_impl_cuCtxSetCurrent(CUcontext ctx);
 CUresult mock_impl_cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
 CUresult mock_impl_cuMemFree_v2(CUdeviceptr dptr);
@@ -883,6 +887,9 @@ CUresult mock_impl_cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t n);
 CUresult mock_impl_cuStreamSynchronize(CUstream stream);
 
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev);
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev);
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev);
+CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active);
 CUresult cuCtxSetCurrent(CUcontext ctx);
 CUresult cuCtxGetCurrent(CUcontext *pctx);
 CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
@@ -895,6 +902,7 @@ long alien_mock_unbound_calls(void);
 static _Thread_local CUcontext t_current;
 static CUcontext g_primary;
 static long g_unbound;
+static long g_primary_refs;
 
 /* True when the calling thread has the primary context bound; otherwise counts the violation. */
 static int shim_bound(void) {
@@ -909,8 +917,27 @@ long alien_mock_unbound_calls(void) {
 
 CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     CUresult r = mock_impl_cuDevicePrimaryCtxRetain(pctx, dev);
-    if (r == CUDA_SUCCESS && pctx != NULL) g_primary = *pctx;
+    if (r == CUDA_SUCCESS && pctx != NULL) {
+        g_primary = *pctx;
+        __atomic_add_fetch(&g_primary_refs, 1, __ATOMIC_SEQ_CST);
+    }
     return r;
+}
+
+CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
+    if (__atomic_load_n(&g_primary_refs, __ATOMIC_SEQ_CST) > 0) __atomic_sub_fetch(&g_primary_refs, 1, __ATOMIC_SEQ_CST);
+    return mock_impl_cuDevicePrimaryCtxRelease(dev);
+}
+
+CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
+    return cuDevicePrimaryCtxRelease(dev);
+}
+
+CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active) {
+    (void)dev;
+    if (flags != NULL) *flags = 0;
+    if (active != NULL) *active = __atomic_load_n(&g_primary_refs, __ATOMIC_SEQ_CST) > 0;
+    return CUDA_SUCCESS;
 }
 
 CUresult cuCtxSetCurrent(CUcontext ctx) {
@@ -947,8 +974,9 @@ CUresult cuStreamSynchronize(CUstream stream) {
 
 ;; Entry points of mock_libcuda.c that the shim wraps; the mock is compiled with each renamed mock_impl_*.
 (def- cuda-shim-renames () -> (list str)
-  (rename-flags (list "cuDevicePrimaryCtxRetain" "cuCtxSetCurrent" "cuMemAlloc_v2" "cuMemFree_v2"
-                      "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuStreamSynchronize")
+  (rename-flags (list "cuDevicePrimaryCtxRetain" "cuDevicePrimaryCtxRelease" "cuDevicePrimaryCtxRelease_v2"
+                      "cuCtxSetCurrent" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2"
+                      "cuStreamSynchronize")
                 nil))
 
 ;; Maps each function name f to "-Df=mock_impl_f".
