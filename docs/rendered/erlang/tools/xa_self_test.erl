@@ -963,6 +963,7 @@ xat_compiler_modules() ->
         "xa_acr_runtime",
         "xa_acr_dirty_io",
         "xa_acr_reactor",
+        "xa_acr_uring_pbuf",
         "xa_acr_par",
         "xa_acr_pass",
         "xa_acr_compile",

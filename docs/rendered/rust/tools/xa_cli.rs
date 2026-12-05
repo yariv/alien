@@ -2731,6 +2731,7 @@ pub fn xac_compiler_modules() -> XacStrList {
         "xa_acr_runtime.aln",
         "xa_acr_dirty_io.aln",
         "xa_acr_reactor.aln",
+        "xa_acr_uring_pbuf.aln",
         "xa_acr_par.aln",
         "xa_acr_pass.aln",
         "xa_acr_compile.aln",

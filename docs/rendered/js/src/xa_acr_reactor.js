@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 40 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 41 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -213,12 +213,24 @@ function xaAcrReactorDataLabels() {
 
 /** Append uring-only state after the existing runtime data to preserve hot epoll offsets. */
 function xaAcrUringDataIr() {
-  return reverse(xaAsm(null, label("acr_uring_eexist"), quadData(0n)));
+  return xaAcrUpbUringDataIr();
 }
 
 /** Declare the trailing uring-only data for manifest validation. */
 function xaAcrUringDataLabels() {
-  return ["acr_uring_eexist"];
+  return ["acr_uring_eexist", "acr_uring_pbuf_on"];
+}
+
+/** Drop the reversed tail rtail (instruction by instruction) from rev, or return nil on a mismatch. */
+// local
+function xaAcrUringDropTail(rev, rtail) {
+  if ((rtail === null)) {
+    return rev;
+  } else if ((pairp(rev) && al_equal(head(rev), head(rtail)))) {
+    return xaAcrUringDropTail(tail(rev), tail(rtail));
+  } else {
+    return null;
+  }
 }
 
 /**
@@ -226,15 +238,12 @@ function xaAcrUringDataLabels() {
  * after user data without shifting any pre-existing .data symbol.
  */
 function xaAcrUringSplitData(xs) {
-  const rev = reverse(xs);
   const tailIr = xaNormInsts(xaAcrUringDataIr());
-  if ((pairp(rev) &&
-    pairp(tail(rev)) &&
-    al_equal(head(rev), head(tail(tailIr))) &&
-    al_equal(head(tail(rev)), head(tailIr)))) {
-    return cons(reverse(tail(tail(rev))), cons([xaOpId("align8")], tailIr));
-  } else {
+  const head_2 = xaAcrUringDropTail(reverse(xs), reverse(tailIr));
+  if ((head_2 === null)) {
     throw new Error("acr-compile: missing uring data suffix");
+  } else {
+    return cons(reverse(head_2), cons([xaOpId("align8")], tailIr));
   }
 }
 
@@ -513,6 +522,7 @@ function xaAcrReactorUringRoutines() {
           [sym("cq"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 16n]],
           [sym("es"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 24n]]
         ],
+        [sym("call-void"), "rt_acr_upb_free", sym("r")],
         [
           sym("if"),
           [sym("!="), sym("es"), 0n],
@@ -1244,7 +1254,7 @@ function xaAcrReactorUringRoutines() {
           ],
           [sym("!="), [sym("call"), "rt_acr_uring_probe_mode", 12800n], 0n]
         ],
-        [sym("ret"), 12801n]
+        [sym("tailcall"), "rt_acr_upb_choose"]
       ],
       [sym("if"), [sym("!="), [sym("call"), "rt_acr_uring_probe_mode", 768n], 0n], [sym("ret"), 769n]],
       [sym("ret"), [sym("call"), "rt_acr_uring_probe_mode", 0n]]
@@ -1583,47 +1593,66 @@ function xaAcrReactorUringRoutines() {
                     [sym("ret"), 0n]
                   ],
                   [
-                    sym("let*"),
-                    [
-                      [sym("fd"), sym("i64"), [sym("-"), [sym("and"), sym("id"), 131071n], 1n]],
-                      [sym("sp"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), sym("fd"), 6n]]]
-                    ],
+                    sym("if"),
+                    [sym("!="), [sym("and"), sym("id"), 4611686018427387904n], 0n],
                     [
                       sym("if"),
                       [
-                        sym("and"),
+                        sym("=="),
                         [
-                          sym("=="),
-                          [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 16n], 255n],
-                          sym("owner")
+                          sym("call"),
+                          "rt_acr_upb_sqe_locked",
+                          sym("r"),
+                          sym("id"),
+                          [sym("load"), sym("i64"), sym("entry"), 8n]
                         ],
-                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 24n], sym("id")]
+                        0n
+                      ],
+                      [sym("ret"), 0n]
+                    ],
+                    [
+                      sym("let*"),
+                      [
+                        [sym("fd"), sym("i64"), [sym("-"), [sym("and"), sym("id"), 131071n], 1n]],
+                        [sym("sp"), sym("i64"), [sym("+"), sym("tbl"), [sym("shl"), sym("fd"), 6n]]]
                       ],
                       [
-                        sym("let"),
+                        sym("if"),
                         [
-                          [
-                            sym("arg"),
-                            sym("i64"),
-                            [sym("or"), [sym("shl"), [sym("or"), 8219n, [sym("load"), sym("i64"), sym("entry"), 8n]], 32n], 1n]
-                          ]
-                        ],
-                        [
-                          sym("if"),
+                          sym("and"),
                           [
                             sym("=="),
-                            [sym("call"), "rt_acr_uring_put_locked", sym("r"), 6n, sym("fd"), sym("arg"), sym("id")],
-                            0n
+                            [sym("and"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sp")], 16n], 255n],
+                            sym("owner")
                           ],
-                          [sym("ret"), 0n]
+                          [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 24n], sym("id")]
                         ],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sp")], 48n, 1n],
                         [
-                          sym("store"),
-                          sym("i64"),
-                          [sym("i64->ptr"), sym("r")],
-                          264n,
-                          [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 264n], 1n]
+                          sym("let"),
+                          [
+                            [
+                              sym("arg"),
+                              sym("i64"),
+                              [sym("or"), [sym("shl"), [sym("or"), 8219n, [sym("load"), sym("i64"), sym("entry"), 8n]], 32n], 1n]
+                            ]
+                          ],
+                          [
+                            sym("if"),
+                            [
+                              sym("=="),
+                              [sym("call"), "rt_acr_uring_put_locked", sym("r"), 6n, sym("fd"), sym("arg"), sym("id")],
+                              0n
+                            ],
+                            [sym("ret"), 0n]
+                          ],
+                          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("sp")], 48n, 1n],
+                          [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("r")],
+                            264n,
+                            [sym("+"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 264n], 1n]
+                          ]
                         ]
                       ]
                     ]
@@ -1765,12 +1794,26 @@ function xaAcrReactorUringRoutines() {
           sym("let"),
           [
             [sym("id"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 24n]],
-            [sym("armed"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 48n]]
+            [sym("armed"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 48n]],
+            [sym("q"), sym("i64"), [sym("call"), "rt_acr_upb_forget_locked", sym("sb"), sym("r"), sym("fd")]]
           ],
+          [sym("if"), [sym("=="), sym("q"), 2n], [sym("ret"), 1n]],
           [
             sym("if"),
             [sym("=="), sym("id"), 0n],
-            [sym("ret"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n]]
+            [
+              sym("progn"),
+              [
+                sym("if"),
+                [
+                  sym("and"),
+                  [sym("=="), sym("q"), 1n],
+                  [sym("=="), [sym("call"), "rt_acr_uring_submit_locked", sym("sb"), sym("r")], 0n]
+                ],
+                [sym("ret"), 1n]
+              ],
+              [sym("ret"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n]]
+            ]
           ],
           [sym("call-void"), "rt_acr_uring_unwatch_locked", sym("r"), sym("sp")],
           [
@@ -1860,7 +1903,7 @@ function xaAcrReactorUringRoutines() {
         ],
         [
           sym("if"),
-          [sym(">="), sym("gen"), 70368744177664n],
+          [sym(">="), sym("gen"), 17592186044416n],
           [
             sym("progn"),
             [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n, 1n],
@@ -2086,6 +2129,11 @@ function xaAcrReactorUringRoutines() {
           ],
           [sym("set!"), sym("sp"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sp")], 40n]]
         ],
+        [
+          sym("set!"),
+          sym("wake"),
+          [sym("call"), "rt_acr_upb_retire_locked", sym("sb"), sym("r"), sym("wake")]
+        ],
         [sym("call-void"), "rt_acr_uring_dispose", sym("r")],
         [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("sb")], 48n, 0n],
         [
@@ -2245,6 +2293,28 @@ function xaAcrReactorUringRoutines() {
                     sym("if"),
                     [sym("and"), [sym("<"), sym("rev"), 0n], [sym("!="), sym("rev"), -2n]],
                     [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n, 1n]
+                  ]
+                ],
+                [sym("continue")]
+              ]
+            ],
+            [
+              sym("if"),
+              [sym("!="), [sym("and"), sym("id"), 4611686018427387904n], 0n],
+              [
+                sym("progn"),
+                [
+                  sym("set!"),
+                  sym("wake"),
+                  [
+                    sym("call"),
+                    "rt_acr_upb_cqe_locked",
+                    sym("sb"),
+                    sym("r"),
+                    sym("id"),
+                    sym("rev"),
+                    [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("p"), 12n]],
+                    sym("wake")
                   ]
                 ],
                 [sym("continue")]
@@ -3029,38 +3099,6 @@ function xaAcrReactorUringRoutines() {
     ],
     [
       sym("routine"),
-      "rt_acr_uring_cancel_locked",
-      [[sym("sb"), sym("i64")], [sym("w"), sym("i64")], [sym("res"), sym("i64")]],
-      sym("->"),
-      null,
-      [sym("attrs"), sym("noguard")],
-      [
-        sym("let"),
-        [[sym("id"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 104n]]],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 48n, sym("res")],
-        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 104n, [sym("xor"), sym("id"), -1n]],
-        [
-          sym("if"),
-          [sym(">"), sym("id"), 0n],
-          [
-            sym("let"),
-            [[sym("r"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 40n]]],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 72n, 7n],
-            [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), sym("w")],
-              0n,
-              [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 144n]
-            ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("r")], 144n, sym("w")],
-            [sym("call-void"), "rt_acr_uring_queue_locked", sym("sb"), sym("w")]
-          ]
-        ]
-      ]
-    ],
-    [
-      sym("routine"),
       "rt_acr_uring_cancel_slot",
       [[sym("r"), sym("i64")], [sym("id"), sym("i64")]],
       sym("->"),
@@ -3344,7 +3382,7 @@ function xaAcrReactorUringRoutines() {
             ],
             [
               sym("if"),
-              [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 112n], 1n],
+              [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 112n], 1n], 0n],
               [sym("call-void"), "rt_acr_uring_cancel_locked", sym("sb"), sym("w"), 0n],
               [
                 sym("let"),
@@ -4311,6 +4349,11 @@ function xaAcrReactorCoreRoutines() {
             ],
             0n
           ],
+          [sym("ret"), 0n]
+        ],
+        [
+          sym("if"),
+          [sym("!="), [sym("call"), "rt_acr_upb_pinned", sym("sp"), sym("fd")], 0n],
           [sym("ret"), 0n]
         ],
         [
@@ -6273,7 +6316,7 @@ function xaAcrReactorCoreRoutines() {
                       [sym("call-void"), "rt_acr_reactor_unlink_locked", sym("whd"), sym("cur")],
                       [
                         sym("if"),
-                        [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112n], 1n],
+                        [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112n], 1n], 0n],
                         [sym("call-void"), "rt_acr_uring_cancel_locked", sym("sp"), sym("cur"), -9n],
                         [
                           sym("progn"),
@@ -6502,9 +6545,17 @@ function xaAcrReactorCoreRoutines() {
                               ]
                             ]
                           ],
-                          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48n, sym("res")],
-                          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n, sym("wh2")],
-                          [sym("set!"), sym("wh2"), sym("cur")]
+                          [
+                            sym("if"),
+                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112n], 3n],
+                            [sym("call-void"), "rt_acr_upb_cancel_locked", sym("sh"), sym("cur"), sym("res")],
+                            [
+                              sym("progn"),
+                              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 48n, sym("res")],
+                              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n, sym("wh2")],
+                              [sym("set!"), sym("wh2"), sym("cur")]
+                            ]
+                          ]
                         ]
                       ],
                       [sym("set!"), sym("cur"), sym("nxt")]
@@ -6598,7 +6649,7 @@ function xaAcrReactorCoreRoutines() {
                   ],
                   [
                     sym("if"),
-                    [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112n], 1n],
+                    [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 112n], 1n], 0n],
                     [sym("call-void"), "rt_acr_uring_cancel_locked", sym("sp"), sym("cur"), -9n],
                     [
                       sym("progn"),
@@ -11592,6 +11643,17 @@ function xaAcrReactorTcpRoutines() {
               ]
             ],
             [
+              sym("let"),
+              [
+                [
+                  sym("u"),
+                  sym("val"),
+                  [sym("call"), "rt_acr_upb_read", sym("th"), sym("fd"), sym("max_b"), sym("tmo_ms")]
+                ]
+              ],
+              [sym("if"), [sym("!="), [sym("val->i64"), sym("u")], 0n], [sym("ret"), sym("u")]]
+            ],
+            [
               sym("let*"),
               [
                 [sym("sbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4096n]]],
@@ -11875,6 +11937,17 @@ function xaAcrReactorTcpRoutines() {
           ],
           [sym("if"), [sym("<"), sym("fd"), 0n], [sym("ret"), [null]]],
           [
+            sym("let"),
+            [
+              [
+                sym("u"),
+                sym("val"),
+                [sym("call"), "rt_acr_upb_write", sym("th"), sym("fd"), sym("data_str"), sym("tmo_ms")]
+              ]
+            ],
+            [sym("if"), [sym("!="), [sym("val->i64"), sym("u")], -8n], [sym("ret"), sym("u")]]
+          ],
+          [
             sym("while"),
             [sym("<"), sym("off"), sym("slen")],
             [
@@ -12113,7 +12186,7 @@ function xaAcrReactorTcpRoutines() {
             [
               sym("if"),
               [sym("=="), sym("op"), 5n],
-              [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("call"), "rt_acr_uring_test_stat", sym("a")], 3n]]]
+              [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("call"), "rt_acr_upb_test_stat", sym("a")], 3n]]]
             ],
             [
               sym("if"),
@@ -18877,183 +18950,187 @@ function xaAcrReactorForms() {
     xaAcrReactorTcpRoutines(),
     xaAcrReactorV6UdpRoutines(),
     xaAcrReactorNodeDataForms(),
-    xaAcrReactorNodeRoutines()
+    xaAcrReactorNodeRoutines(),
+    xaAcrUpbRoutines()
   ]);
 }
 
 /** Return the exact signature allowlist matching every (routine ...) in xa-acr-reactor-forms. */
 function xaAcrReactorExpectedSigs() {
-  return [
-    ["rt_acr_uring_probe_multi", null, ["i64"]],
-    ["rt_acr_uring_choose_mode", null, ["i64"]],
-    ["rt_acr_uring_probe_mode", ["i64"], ["i64"]],
-    ["rt_acr_uring_enable_locked", ["i64"], ["i64"]],
-    ["rt_acr_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_uring_clear_queue", ["i64"], null],
-    ["rt_acr_uring_enqueue_locked", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_uring_submit_locked", ["i64", "i64"], ["i64"]],
-    ["rt_acr_uring_local_p", ["i64"], ["i64"]],
-    ["rt_acr_uring_kick", ["i64"], null],
-    ["rt_acr_uring_put_locked", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_uring_pending", ["i64"], ["i64"]],
-    ["rt_acr_uring_flush_locked", ["i64"], ["i64"]],
-    ["rt_acr_uring_unwatch_locked", ["i64", "i64"], null],
-    ["rt_acr_uring_forget_locked", ["i64", "i64"], ["i64"]],
-    ["rt_acr_uring_cancel_token_locked", ["i64", "i64"], ["i64"]],
-    ["rt_acr_uring_watch_locked", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_uring_refresh_locked", ["i64", "i64", "i64", "i64"], null],
-    ["rt_acr_uring_writer_left_locked", ["i64", "i64"], null],
-    ["rt_acr_uring_migrate_locked", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_uring_retire", ["i64"], null],
-    ["rt_acr_uring_harvest_locked", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_uring_bridge_locked", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_uring_cq_ready", ["i64"], ["i64"]],
-    ["rt_acr_uring_needs_enter", ["i64"], ["i64"]],
-    ["rt_acr_uring_wait", ["i64", "i64"], null],
-    ["rt_acr_uring_spin", ["i64", "i64"], null],
-    ["rt_acr_uring_peer_locked", ["i64", "i64"], ["i64"]],
-    ["rt_acr_uring_inline_poll", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_cache_edge_locked", ["i64", "i64", "i64"], null],
-    ["rt_acr_uring_dispose", ["i64"], null],
-    ["rt_acr_uring_open", ["i64", "i64"], ["i64"]],
-    ["rt_acr_uring_init_shards", ["i64", "i64"], null],
-    ["rt_acr_uring_queue_locked", ["i64", "i64"], null],
-    ["rt_acr_uring_cancel_locked", ["i64", "i64", "i64"], null],
-    ["rt_acr_uring_cancel_slot", ["i64", "i64"], ["i64"]],
-    ["rt_acr_uring_cancel_done", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_uring_sqe", ["i64", "i64", "i64", "i64", "i64", "i64"], null],
-    ["rt_acr_uring_find_locked", ["i64", "i64"], ["i64"]],
-    ["rt_acr_uring_token_locked", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_expire_locked", ["i64", "i64", "i64"], ["i64", "i64"]],
-    ["rt_acr_reactor_dispatch_locked", ["i64", "i64", "i64", "i64"], ["i64", "i64"]],
-    ["rt_acr_uring_stage_locked", ["i64", "i64", "i64", "i64", "i64"], ["i64", "i64", "i64"]],
-    ["rt_acr_uring_fail", ["i64", "i64"], null],
-    ["rt_acr_uring_entry", ["i64"], null],
-    ["rt_acr_uring_shards", null, ["i64"]],
-    ["rt_acr_uring_test_stat", ["i64"], ["i64"]],
-    ["rt_acr_reactor_shard_ptr", ["i64"], ["i64"]],
-    ["rt_acr_reactor_default_shard", ["i64"], ["i64"]],
-    ["rt_acr_reactor_timeout_ns", ["i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_publish_wait", ["i64", "i64", "i64", "i64"], null],
-    ["rt_acr_reactor_fdsh_ptr", ["i64"], ["i64"]],
-    ["rt_acr_reactor_lock_home", ["i64"], ["i64"]],
-    ["rt_acr_reactor_rehome", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_lock_route", ["i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_pack_ev", ["i64", "i64", "i64"], null],
-    ["rt_acr_reactor_fdwt_ptr", ["i64"], ["i64"]],
-    ["rt_acr_reactor_heap_place", ["i64", "i64", "i64", "i64"], null],
-    ["rt_acr_reactor_heap_up", ["i64", "i64", "i64", "i64"], null],
-    ["rt_acr_reactor_heap_down", ["i64", "i64", "i64", "i64", "i64"], null],
-    ["rt_acr_reactor_heap_push", ["i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_heap_remove", ["i64", "i64"], null],
-    ["rt_acr_reactor_poll_shard_ex", ["i64", "i64", "i64", "i64", "i64", "i64"], null],
-    ["rt_acr_reactor_poll_shard", ["i64", "i64", "i64", "i64", "i64"], null],
-    ["rt_acr_reactor_steal_poll_peers", ["i64", "i64", "i64", "i64"], null],
-    ["rt_acr_reactor_peer_stalled", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_link_locked", ["i64", "i64"], null],
-    ["rt_acr_reactor_unlink_locked", ["i64", "i64"], null],
-    ["rt_acr_reactor_fd_iter", ["i64", "i64"], ["i64", "i64"]],
-    ["rt_acr_reactor_rearm_or_del_locked", ["i64", "i64", "i64"], null],
-    ["rt_acr_reactor_fdst_ptr", ["i64"], ["i64"]],
-    ["rt_acr_reactor_fd_et_locked", ["i64"], ["i64"]],
-    ["rt_acr_reactor_wake_list", ["i64"], null],
-    ["rt_acr_reactor_del_fd", ["i64"], null],
-    ["rt_acr_reactor_cancel_where", ["i64", "i64", "i64"], null],
-    ["rt_acr_reactor_cancel_key", ["i64"], null],
-    ["rt_acr_reactor_cancel_key_fd", ["i64", "i64"], null],
-    ["rt_acr_reactor_cancel_actor", ["i64"], null],
-    ["rt_acr_reactor_expire", ["i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_dispatch", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_entry", ["i64"], null],
-    ["rt_acr_reactor_ensure", null, null],
-    ["rt_acr_reactor_wait_fd_key", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_wait_fd_dl", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_wait_op", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64", "i64"]],
-    ["rt_acr_reactor_epoll_link_locked", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_wait_impl", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_wait_fd_tok", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_wait_fd_rel", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_fdep_ptr", ["i64"], ["i64"]],
-    ["rt_acr_tcp_fd_publish_stream", ["i64"], ["val"]],
-    ["rt_acr_tcp_fd_publish_kind", ["i64", "i64"], ["val"]],
-    ["rt_acr_reactor_wait_park", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_reactor_wait_fd", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_ux_lstat", ["i64", "i64"], ["i64"]],
-    ["rt_acr_unix_listen", ["val"], ["val"]],
-    ["rt_acr_unix_connect", ["val"], ["val"]],
-    ["rt_acr_unix_accept", ["val"], ["val"]],
-    ["rt_acr_ux_read_line_impl", ["val", "i64", "i64"], ["val"]],
-    ["rt_acr_unix_read_line", ["val"], ["val"]],
-    ["rt_acr_unix_read_line_bounded", ["val", "val", "val"], ["val"]],
-    ["rt_acr_ux_write_impl", ["val", "val", "i64"], ["val"]],
-    ["rt_acr_unix_write", ["val", "val"], ["val"]],
-    ["rt_acr_unix_write_bounded", ["val", "val", "val"], ["val"]],
-    ["rt_acr_unix_close", ["val"], ["val"]],
-    ["rt_acr_tcp_fd_lock_ptr", ["i64"], ["i64"]],
-    ["rt_acr_tcp_fd_publish", ["i64"], ["val"]],
-    ["rt_acr_tcp_fd_slot_locked", ["i64"], ["i64"]],
-    ["rt_acr_tcp_fd_live_p", ["i64"], ["i64"]],
-    ["rt_acr_tcp_fd_get", ["i64"], ["i64"]],
-    ["rt_acr_tcp_fd_take", ["i64"], ["i64"]],
-    ["rt_acr_tcp_fd_put", ["i64"], null],
-    ["rt_acr_net_wait_dl", ["i64", "i64"], ["i64", "i64"]],
-    ["rt_acr_connect_wait", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_monotonic_ns", ["val"], ["val"]],
-    ["rt_acr_tcp_listen", ["val"], ["val"]],
-    ["rt_acr_tcp_listen_reuseport", ["val"], ["val"]],
-    ["rt_acr_tcp_accept", ["val", "val"], ["val"]],
-    ["rt_acr_tcp_connect", ["val", "val", "val"], ["val"]],
-    ["rt_acr_tcp_read", ["val", "val", "val"], ["val"]],
-    ["rt_acr_tcp_write", ["val", "val", "val"], ["val"]],
-    ["rt_acr_tcp_sendfile", ["val", "val", "val"], ["val"]],
-    ["rt_acr_xfer_live", ["i64", "i64"], ["i64"]],
-    ["rt_acr_xfer_deadline", ["i64"], ["i64"]],
-    ["rt_acr_tcp_xfer", ["val", "val", "val", "i64"], ["val"]],
-    ["rt_acr_tcp_file_open", ["i64", "i64", "i64"], ["i64", "i64"]],
-    ["rt_acr_tcp_sendfile_impl", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_tcp_splice_impl", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_uring_probe", null, ["i64"]],
-    ["rt_acr_tcp_close", ["val"], ["val"]],
-    ["rt_acr_parse_ipv6", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_fmt_ipv4", ["i64"], ["val"]],
-    ["rt_acr_fmt_ipv6", ["i64"], ["val"]],
-    ["rt_acr_tcp6_listen", ["val"], ["val"]],
-    ["rt_acr_tcp6_listen_reuseport", ["val"], ["val"]],
-    ["rt_acr_tcp6_connect", ["val", "val", "val"], ["val"]],
-    ["rt_acr_udp_bind", ["val", "val"], ["val"]],
-    ["rt_acr_udp_send_to", ["val", "val", "val", "val", "val"], ["val"]],
-    ["rt_acr_udp_recv_from", ["val", "val", "val"], ["val"]],
-    ["rt_acr_udp_close", ["val"], ["val"]],
-    ["rt_acr_node_backoff", ["i64"], null],
-    ["rt_acr_node_lock_peer", ["i64", "i64"], ["i64"]],
-    ["rt_acr_node_wait_dl", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_node_xfer", ["i64", "i64", "i64", "i64", "i64"], ["i64", "i64"]],
-    ["rt_acr_node_client_hs", ["i64"], ["i64"]],
-    ["rt_acr_node_dial", ["i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_node_peer_get", ["i64"], ["i64"]],
-    ["rt_acr_node_drop_fd_locked", ["i64", "i64"], null],
-    ["rt_acr_node_write_frame", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_node_send_remote", ["i64", "i64", "val"], ["val"]],
-    ["rt_acr_node_send_mon_req", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_node_read_exact_dl", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_ctrl_write_exact", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_ctrl_alloc", null, ["i64"]],
-    ["rt_acr_ctrl_free", ["i64"], null],
-    ["rt_acr_ctrl_worker_entry", ["i64"], null],
-    ["rt_acr_ctrl_ensure", null, null],
-    ["rt_acr_ctrl_submit", ["i64"], ["i64"]],
-    ["rt_acr_node_send_down_async", ["i64", "i64", "i64", "i64", "i64"], null],
-    ["rt_acr_node_send_demon_async", ["i64", "i64", "i64", "i64", "i64", "i64"], null],
-    ["rt_acr_peer_watch_read_hdr", ["i64", "i64", "i64", "i64"], ["i64"]],
-    ["rt_acr_peer_watch_loop", ["i64"], null],
-    ["rt_acr_node_read_hdr", ["i64", "i64"], ["i64"]],
-    ["rt_acr_node_conn_loop", ["i64"], null],
-    ["rt_acr_node_accept_loop", ["i64"], null],
-    ["rt_acr_node_listen", ["val", "val"], ["val"]],
-    ["rt_acr_node_connect", ["val", "val", "val"], ["val"]]
-  ];
+  return xaAppendFast(
+    xaAcrUpbExpectedSigs(),
+    [
+      ["rt_acr_uring_probe_multi", null, ["i64"]],
+      ["rt_acr_uring_choose_mode", null, ["i64"]],
+      ["rt_acr_uring_probe_mode", ["i64"], ["i64"]],
+      ["rt_acr_uring_enable_locked", ["i64"], ["i64"]],
+      ["rt_acr_uring_enter", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_uring_clear_queue", ["i64"], null],
+      ["rt_acr_uring_enqueue_locked", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_uring_submit_locked", ["i64", "i64"], ["i64"]],
+      ["rt_acr_uring_local_p", ["i64"], ["i64"]],
+      ["rt_acr_uring_kick", ["i64"], null],
+      ["rt_acr_uring_put_locked", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_uring_pending", ["i64"], ["i64"]],
+      ["rt_acr_uring_flush_locked", ["i64"], ["i64"]],
+      ["rt_acr_uring_unwatch_locked", ["i64", "i64"], null],
+      ["rt_acr_uring_forget_locked", ["i64", "i64"], ["i64"]],
+      ["rt_acr_uring_cancel_token_locked", ["i64", "i64"], ["i64"]],
+      ["rt_acr_uring_watch_locked", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_uring_refresh_locked", ["i64", "i64", "i64", "i64"], null],
+      ["rt_acr_uring_writer_left_locked", ["i64", "i64"], null],
+      ["rt_acr_uring_migrate_locked", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_uring_retire", ["i64"], null],
+      ["rt_acr_uring_harvest_locked", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_uring_bridge_locked", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_uring_cq_ready", ["i64"], ["i64"]],
+      ["rt_acr_uring_needs_enter", ["i64"], ["i64"]],
+      ["rt_acr_uring_wait", ["i64", "i64"], null],
+      ["rt_acr_uring_spin", ["i64", "i64"], null],
+      ["rt_acr_uring_peer_locked", ["i64", "i64"], ["i64"]],
+      ["rt_acr_uring_inline_poll", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_cache_edge_locked", ["i64", "i64", "i64"], null],
+      ["rt_acr_uring_dispose", ["i64"], null],
+      ["rt_acr_uring_open", ["i64", "i64"], ["i64"]],
+      ["rt_acr_uring_init_shards", ["i64", "i64"], null],
+      ["rt_acr_uring_queue_locked", ["i64", "i64"], null],
+      ["rt_acr_uring_cancel_locked", ["i64", "i64", "i64"], null],
+      ["rt_acr_uring_cancel_slot", ["i64", "i64"], ["i64"]],
+      ["rt_acr_uring_cancel_done", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_uring_sqe", ["i64", "i64", "i64", "i64", "i64", "i64"], null],
+      ["rt_acr_uring_find_locked", ["i64", "i64"], ["i64"]],
+      ["rt_acr_uring_token_locked", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_expire_locked", ["i64", "i64", "i64"], ["i64", "i64"]],
+      ["rt_acr_reactor_dispatch_locked", ["i64", "i64", "i64", "i64"], ["i64", "i64"]],
+      ["rt_acr_uring_stage_locked", ["i64", "i64", "i64", "i64", "i64"], ["i64", "i64", "i64"]],
+      ["rt_acr_uring_fail", ["i64", "i64"], null],
+      ["rt_acr_uring_entry", ["i64"], null],
+      ["rt_acr_uring_shards", null, ["i64"]],
+      ["rt_acr_uring_test_stat", ["i64"], ["i64"]],
+      ["rt_acr_reactor_shard_ptr", ["i64"], ["i64"]],
+      ["rt_acr_reactor_default_shard", ["i64"], ["i64"]],
+      ["rt_acr_reactor_timeout_ns", ["i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_publish_wait", ["i64", "i64", "i64", "i64"], null],
+      ["rt_acr_reactor_fdsh_ptr", ["i64"], ["i64"]],
+      ["rt_acr_reactor_lock_home", ["i64"], ["i64"]],
+      ["rt_acr_reactor_rehome", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_lock_route", ["i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_pack_ev", ["i64", "i64", "i64"], null],
+      ["rt_acr_reactor_fdwt_ptr", ["i64"], ["i64"]],
+      ["rt_acr_reactor_heap_place", ["i64", "i64", "i64", "i64"], null],
+      ["rt_acr_reactor_heap_up", ["i64", "i64", "i64", "i64"], null],
+      ["rt_acr_reactor_heap_down", ["i64", "i64", "i64", "i64", "i64"], null],
+      ["rt_acr_reactor_heap_push", ["i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_heap_remove", ["i64", "i64"], null],
+      ["rt_acr_reactor_poll_shard_ex", ["i64", "i64", "i64", "i64", "i64", "i64"], null],
+      ["rt_acr_reactor_poll_shard", ["i64", "i64", "i64", "i64", "i64"], null],
+      ["rt_acr_reactor_steal_poll_peers", ["i64", "i64", "i64", "i64"], null],
+      ["rt_acr_reactor_peer_stalled", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_link_locked", ["i64", "i64"], null],
+      ["rt_acr_reactor_unlink_locked", ["i64", "i64"], null],
+      ["rt_acr_reactor_fd_iter", ["i64", "i64"], ["i64", "i64"]],
+      ["rt_acr_reactor_rearm_or_del_locked", ["i64", "i64", "i64"], null],
+      ["rt_acr_reactor_fdst_ptr", ["i64"], ["i64"]],
+      ["rt_acr_reactor_fd_et_locked", ["i64"], ["i64"]],
+      ["rt_acr_reactor_wake_list", ["i64"], null],
+      ["rt_acr_reactor_del_fd", ["i64"], null],
+      ["rt_acr_reactor_cancel_where", ["i64", "i64", "i64"], null],
+      ["rt_acr_reactor_cancel_key", ["i64"], null],
+      ["rt_acr_reactor_cancel_key_fd", ["i64", "i64"], null],
+      ["rt_acr_reactor_cancel_actor", ["i64"], null],
+      ["rt_acr_reactor_expire", ["i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_dispatch", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_entry", ["i64"], null],
+      ["rt_acr_reactor_ensure", null, null],
+      ["rt_acr_reactor_wait_fd_key", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_wait_fd_dl", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_wait_op", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64", "i64"]],
+      ["rt_acr_reactor_epoll_link_locked", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_wait_impl", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_wait_fd_tok", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_wait_fd_rel", ["i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_fdep_ptr", ["i64"], ["i64"]],
+      ["rt_acr_tcp_fd_publish_stream", ["i64"], ["val"]],
+      ["rt_acr_tcp_fd_publish_kind", ["i64", "i64"], ["val"]],
+      ["rt_acr_reactor_wait_park", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_reactor_wait_fd", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_ux_lstat", ["i64", "i64"], ["i64"]],
+      ["rt_acr_unix_listen", ["val"], ["val"]],
+      ["rt_acr_unix_connect", ["val"], ["val"]],
+      ["rt_acr_unix_accept", ["val"], ["val"]],
+      ["rt_acr_ux_read_line_impl", ["val", "i64", "i64"], ["val"]],
+      ["rt_acr_unix_read_line", ["val"], ["val"]],
+      ["rt_acr_unix_read_line_bounded", ["val", "val", "val"], ["val"]],
+      ["rt_acr_ux_write_impl", ["val", "val", "i64"], ["val"]],
+      ["rt_acr_unix_write", ["val", "val"], ["val"]],
+      ["rt_acr_unix_write_bounded", ["val", "val", "val"], ["val"]],
+      ["rt_acr_unix_close", ["val"], ["val"]],
+      ["rt_acr_tcp_fd_lock_ptr", ["i64"], ["i64"]],
+      ["rt_acr_tcp_fd_publish", ["i64"], ["val"]],
+      ["rt_acr_tcp_fd_slot_locked", ["i64"], ["i64"]],
+      ["rt_acr_tcp_fd_live_p", ["i64"], ["i64"]],
+      ["rt_acr_tcp_fd_get", ["i64"], ["i64"]],
+      ["rt_acr_tcp_fd_take", ["i64"], ["i64"]],
+      ["rt_acr_tcp_fd_put", ["i64"], null],
+      ["rt_acr_net_wait_dl", ["i64", "i64"], ["i64", "i64"]],
+      ["rt_acr_connect_wait", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_monotonic_ns", ["val"], ["val"]],
+      ["rt_acr_tcp_listen", ["val"], ["val"]],
+      ["rt_acr_tcp_listen_reuseport", ["val"], ["val"]],
+      ["rt_acr_tcp_accept", ["val", "val"], ["val"]],
+      ["rt_acr_tcp_connect", ["val", "val", "val"], ["val"]],
+      ["rt_acr_tcp_read", ["val", "val", "val"], ["val"]],
+      ["rt_acr_tcp_write", ["val", "val", "val"], ["val"]],
+      ["rt_acr_tcp_sendfile", ["val", "val", "val"], ["val"]],
+      ["rt_acr_xfer_live", ["i64", "i64"], ["i64"]],
+      ["rt_acr_xfer_deadline", ["i64"], ["i64"]],
+      ["rt_acr_tcp_xfer", ["val", "val", "val", "i64"], ["val"]],
+      ["rt_acr_tcp_file_open", ["i64", "i64", "i64"], ["i64", "i64"]],
+      ["rt_acr_tcp_sendfile_impl", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_tcp_splice_impl", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_uring_probe", null, ["i64"]],
+      ["rt_acr_tcp_close", ["val"], ["val"]],
+      ["rt_acr_parse_ipv6", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_fmt_ipv4", ["i64"], ["val"]],
+      ["rt_acr_fmt_ipv6", ["i64"], ["val"]],
+      ["rt_acr_tcp6_listen", ["val"], ["val"]],
+      ["rt_acr_tcp6_listen_reuseport", ["val"], ["val"]],
+      ["rt_acr_tcp6_connect", ["val", "val", "val"], ["val"]],
+      ["rt_acr_udp_bind", ["val", "val"], ["val"]],
+      ["rt_acr_udp_send_to", ["val", "val", "val", "val", "val"], ["val"]],
+      ["rt_acr_udp_recv_from", ["val", "val", "val"], ["val"]],
+      ["rt_acr_udp_close", ["val"], ["val"]],
+      ["rt_acr_node_backoff", ["i64"], null],
+      ["rt_acr_node_lock_peer", ["i64", "i64"], ["i64"]],
+      ["rt_acr_node_wait_dl", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_node_xfer", ["i64", "i64", "i64", "i64", "i64"], ["i64", "i64"]],
+      ["rt_acr_node_client_hs", ["i64"], ["i64"]],
+      ["rt_acr_node_dial", ["i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_node_peer_get", ["i64"], ["i64"]],
+      ["rt_acr_node_drop_fd_locked", ["i64", "i64"], null],
+      ["rt_acr_node_write_frame", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_node_send_remote", ["i64", "i64", "val"], ["val"]],
+      ["rt_acr_node_send_mon_req", ["i64", "i64", "i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_node_read_exact_dl", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_ctrl_write_exact", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_ctrl_alloc", null, ["i64"]],
+      ["rt_acr_ctrl_free", ["i64"], null],
+      ["rt_acr_ctrl_worker_entry", ["i64"], null],
+      ["rt_acr_ctrl_ensure", null, null],
+      ["rt_acr_ctrl_submit", ["i64"], ["i64"]],
+      ["rt_acr_node_send_down_async", ["i64", "i64", "i64", "i64", "i64"], null],
+      ["rt_acr_node_send_demon_async", ["i64", "i64", "i64", "i64", "i64", "i64"], null],
+      ["rt_acr_peer_watch_read_hdr", ["i64", "i64", "i64", "i64"], ["i64"]],
+      ["rt_acr_peer_watch_loop", ["i64"], null],
+      ["rt_acr_node_read_hdr", ["i64", "i64"], ["i64"]],
+      ["rt_acr_node_conn_loop", ["i64"], null],
+      ["rt_acr_node_accept_loop", ["i64"], null],
+      ["rt_acr_node_listen", ["val", "val"], ["val"]],
+      ["rt_acr_node_connect", ["val", "val", "val"], ["val"]]
+    ]
+  );
 }
 
 /** Extend fn-lbl-map with first-class ACR non-blocking unix-*, and node-* builtin closure mappings. */

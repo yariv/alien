@@ -1733,6 +1733,7 @@ func xrtCompilerModules() any {
 		"src/xa_acr_runtime.aln",
 		"src/xa_acr_dirty_io.aln",
 		"src/xa_acr_reactor.aln",
+		"src/xa_acr_uring_pbuf.aln",
 		"src/xa_acr_par.aln",
 		"src/xa_acr_pass.aln",
 		"src/xa_acr_compile.aln",
