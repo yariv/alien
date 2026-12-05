@@ -269,7 +269,7 @@
              (venv-exe (if (or (not (null hint)) (fx= (len venv) 0)) nil
                          (probe-torch-python (sh/path-join venv "bin/python3") nil)))
              (platform-exe (if (or (not (null hint)) (not (null venv-exe))) nil
-                             (probe-torch-python "/usr/local/fbcode/platform010/bin/python3.12" nil))))
+                             (probe-torch-python (sh/getenv "ALIEN_TORCH_PYTHON") nil))))
         (cond
           ((not (null hint)) hint)
           ((not (null venv-exe)) venv-exe)

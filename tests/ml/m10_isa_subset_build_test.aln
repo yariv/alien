@@ -42,7 +42,7 @@
 (def main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((tmp (sh/mktemp-dir "m10-isa-subset."))
          (gcc (sh/which "gcc"))
-         (clang-par (sh/which "clang.par"))
+         (clang-par (sh/getenv "ALIEN_ML_SAN_CC"))
          (clang (if (null clang-par) (sh/which "clang") clang-par))
          (ok-gcc (compiler-ok? gcc "gcc" tmp))
          (ok-clang (compiler-ok? clang "clang" tmp))
