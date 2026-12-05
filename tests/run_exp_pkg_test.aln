@@ -1264,7 +1264,7 @@
     (run-modes repo-dir alien "exp_mime --strict-types --caps none" "tests/exp_mime_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
     (run-pure-a64 repo-dir alien tmp-dir "exp_mime" "tests/exp_mime_test.aln")
-    (run-modes repo-dir alien "exp_mime 50k ops in <100 ms and bombs rejected in <1 ms" "tests/exp_mime_scale_test.aln"
+    (run-modes repo-dir alien "exp_mime 50k ops in <250 ms and bombs rejected in <1 ms" "tests/exp_mime_scale_test.aln"
       (list "--strict-types" "--caps" "io") "MIME_SCALE_OK" (list 'o2))))
 
 ;; Runs the selected experimental test section and returns the (pass . fail) tally.

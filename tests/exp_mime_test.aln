@@ -450,7 +450,7 @@
         (equal (m/mime-safe-filename (cat "a" (bs (list 194 133)) "b" (bs (list 226 128 139 239 187 191)))) "ab")
         (equal (m/mime-safe-filename (cat "caf" (bs (list 195 169)) ".txt")) (cat "caf" (bs (list 195 169)) ".txt"))
         (equal (m/mime-safe-filename (cat (rep "a" 254) (bs (list 195 169)))) (rep "a" 254))
-        (match big-cd ((res/Ok p) (match (m/multipart-encode (list p) "B1") ((res/Err e) (equal e "mime: part headers exceed the header byte budget")) (_ nil))) (_ nil))
+        (err-is big-cd "mime: part headers exceed the header byte budget")
         (match small ((res/Ok p) (res/err-p (m/multipart-encode-opts (list p) "B1" (m/mime-opts 67108864 1000 64 10)))) (_ nil))
         (match small ((res/Ok p) (res/ok-p (m/multipart-encode-opts (list p) "B1" (m/mime-opts 67108864 1000 64 44)))) (_ nil))
         (match small ((res/Ok p) (res/err-p (m/multipart-encode-opts (list p) "B1" (m/mime-opts 67108864 1000 64 43)))) (_ nil))
@@ -477,13 +477,110 @@
       0)))
 
 ;; Builds n distinct ";pK=v" parameters.
-(def- params-n ((n i64) (acc (list str))) -> str
-  (if (fx= n 0) (string-join acc "") (params-n (fx- n 1) (cons (cat ";p" (str n) "=v") acc))))
+(def- params-n ((n i64) (acc (list str))) -> str (params-nv n "v" acc))
+
+;; Builds n distinct ";pK=<v>" parameters.
+(def- params-nv ((n i64) (v str) (acc (list str))) -> str
+  (if (fx= n 0) (string-join acc "") (params-nv (fx- n 1) v (cons (cat ";p" (str n) "=" v) acc))))
+
+;; True when the forged parse-lisp value src fails the predicate named by kind ("mt", "ar", "cd" or "part").
+(def- forged-fails? ((kind str) (src str)) -> bool
+  (let ((x (car (parse-lisp src))))
+    (not (cond ((equal kind "mt") (m/media-type? x)) ((equal kind "ar") (m/accept-range? x))
+               ((equal kind "cd") (m/content-disposition? x)) (t (m/multipart-part? x))))))
+
+;; True when every element of a parse result satisfies pred.
+(def- (all-pass? a) ((pred (fn (a) bool)) (xs (list a))) -> bool
+  (or (null xs) (and (funcall pred (car xs)) (all-pass? pred (cdr xs)))))
+
+;; Parses multipart text with boundary B and checks every part against multipart-part?.
+(def- parts-pass? ((body str)) -> bool
+  (match (m/multipart-parse "multipart/form-data; boundary=B" body) ((res/Ok ps) (all-pass? (lambda ((p m/Part)) -> bool (m/multipart-part? p)) ps)) (_ nil)))
+
+;; Regressions for merge-time Opus review d8490dac (MEDIUM-1 device names, LOW-2..LOW-5) and the parse/encode
+;; stability checks that go with them.
+(def- opus-review () -> i64
+  (let ((zw (bs (list 226 128 139))) (sup1 (bs (list 194 185))) (sup2 (bs (list 194 178))) (sup3 (bs (list 194 179))))
+    (first-bad
+      (list
+        (equal (m/mime-safe-filename (cat "CON" (rep " " 300) "x")) "_CON")
+        (equal (m/mime-safe-filename (cat "nul" (rep " " 260) ".txt")) "_nul")
+        (equal (m/mime-safe-filename (cat "aux" (rep " " 252) "x")) "_aux")
+        (equal (m/mime-safe-filename (cat "CON" (rep zw 300) (rep " " 300) "x")) "_CON")
+        (equal (m/mime-safe-filename "CON      .txt") "_CON      .txt")
+        (equal (m/mime-safe-filename "COM1     .tar.gz") "_COM1     .tar.gz")
+        (equal (m/mime-safe-filename (cat "com" sup1)) (cat "_com" sup1))
+        (equal (m/mime-safe-filename (cat "COM" sup2 ".txt")) (cat "_COM" sup2 ".txt"))
+        (equal (m/mime-safe-filename (cat "lpt" sup3)) (cat "_lpt" sup3))
+        (equal (m/mime-safe-filename (cat "LPT" sup1 " .x")) (cat "_LPT" sup1 " .x"))
+        (equal (m/mime-safe-filename (cat "COM" (bs (list 226 129 180)))) (cat "COM" (bs (list 226 129 180))))
+        (equal (m/mime-safe-filename "conin$.log") "_conin$.log")
+        (equal (m/mime-safe-filename "CONOUT$") "_CONOUT$")
+        (equal (m/mime-safe-filename "_CON") "_CON")
+        (let ((r (m/mime-safe-filename (cat "CON." (rep "a" 251))))) (and (fx= (len r) 255) (string-eq-at r 0 "_CON.a")))
+        (equal (m/mime-safe-filename (cat (bs (list 239 188 142 239 188 142)) (bs (list 239 189 133 239 189 148 239 189 131)))) "etc")
+        (equal (m/mime-safe-filename (bs (list 239 188 163 239 188 175 239 188 174))) "_CON")
+        (equal (m/mime-safe-filename (cat "a" (bs (list 239 188 154)) "b")) "a_b")
+        (equal (m/mime-safe-filename (cat "a" (bs (list 194 165)) "b" (bs (list 226 130 169)) "c")) "a_b_c")
+        (equal (m/mime-safe-filename (cat ".." (bs (list 226 136 150)) "etc")) "etc")
+        (equal (m/mime-safe-filename (cat "x" (bs (list 239 185 168)) "y")) "y")
+        (equal (m/mime-safe-filename (cat "x" (bs (list 226 149 177)) "y" (bs (list 226 149 178)) "z")) "z")
+        (equal (m/mime-safe-filename (cat "x" (bs (list 226 167 181)) "y")) "y")
+        (equal (m/mime-safe-filename (cat "a" (bs (list 226 129 160 226 128 168 225 160 142 194 173 239 184 143 205 143 243 160 129 129)) "b")) "ab")
+        (equal (m/mime-safe-filename (cat "a" (bs (list 194 160)) "b")) (cat "a" (bs (list 194 160)) "b"))
+        (equal (cd-text "attachment; filename*=ISO-8859-1''a%9B31mb") "ERR")
+        (equal (cd-text "attachment; filename*=UTF-8''a%C2%85b") "ERR")
+        (equal (cd-text "attachment; filename*0*=UTF-8''a; filename*1*=%C2%9F") "ERR")
+        (equal (cd-text "attachment; filename*=UTF-8''a%C2%A0b") (cat "attachment|-|a" (bs (list 194 160)) "b"))
+        (equal (cd-text (cat "attachment; filename=\"a" (bs (list 194 133)) "b\"")) (cat "attachment|-|a" (bs (list 194 133)) "b"))
+        (res/err-p (m/rfc2047-decode "=?ISO-8859-1?Q?a=85b?="))
+        (res/err-p (m/rfc2047-decode "=?UTF-8?B?YcKbYg==?="))
+        (res/err-p (m/content-disposition-new "attachment" (list (cons "filename*" (cat "a" (bs (list 194 133)) "b")))))
+        (err-is (m/media-type-parse (cat "text/plain" (params-nv 1000 "vvvvvvvvvv" nil))) "mime: formatted media type exceeds 16384 bytes")
+        (match (m/media-type-parse (cat "text/plain" (params-nv 1000 "vvvvvvvvv" nil))) ((res/Ok v) (res/ok-p (m/media-type-format v))) (_ nil))
+        (err-is (m/content-disposition-parse (cat "attachment;filename=" (rep "f" 16362))) "mime: formatted disposition exceeds 16384 bytes")
+        (match (m/content-disposition-parse (cat "attachment;filename=" (rep "f" 16359))) ((res/Ok d) (res/ok-p (m/content-disposition-format d))) (_ nil))
+        (err-is (m/content-disposition-new "attachment" (list (cons "filename*" (rep (bs (list 195 169)) 3000)))) "mime: formatted disposition exceeds 16384 bytes")
+        (err-is (m/media-type-new "text" "plain" (list (cons "a" (rep "\"" 8200)))) "mime: formatted media type exceeds 16384 bytes")
+        (forged-fails? "mt" "#(__struct_exp.mime/mediatype \"te\nxt\" \"plain\" nil)")
+        (forged-fails? "mt" "#(__struct_exp.mime/mediatype \"TEXT\" \"plain\" nil)")
+        (forged-fails? "mt" "#(__struct_exp.mime/mediatype \"text\" \"plain\" ((\"a\" . \"1\") (\"a\" . \"2\")))")
+        (m/media-type? (car (parse-lisp "#(__struct_exp.mime/mediatype \"text\" \"plain\" ((\"a\" . \"1\")))")))
+        (forged-fails? "ar" "#(__struct_exp.mime/acceptrange \"*\" \"html\" nil 500)")
+        (forged-fails? "ar" "#(__struct_exp.mime/acceptrange \"text\" \"html\" ((\"q\" . \"1\")) 500)")
+        (forged-fails? "ar" "#(__struct_exp.mime/acceptrange \"Text\" \"html\" nil 500)")
+        (m/accept-range? (car (parse-lisp "#(__struct_exp.mime/acceptrange \"text\" \"*\" ((\"level\" . \"1\")) 500)")))
+        (forged-fails? "cd" "#(__struct_exp.mime/disposition \"in line\" nil)")
+        (forged-fails? "cd" "#(__struct_exp.mime/disposition \"inline\" ((\"a*b\" . \"x\")))")
+        (forged-fails? "part"
+          "#(__struct_exp.mime/part ((\"content-disposition\" . \"form-data; name=a\")) \"b\" nil nil \"body\")")
+        (forged-fails? "part" "#(__struct_exp.mime/part ((\"X-A\" . \"1\")) nil nil nil \"body\")")
+        (forged-fails? "part" "#(__struct_exp.mime/part ((\"x-a\" . \" 1\")) nil nil nil \"body\")")
+        (m/multipart-part? (car (parse-lisp "#(__struct_exp.mime/part ((\"content-disposition\" . \"form-data; name=a\")) \"a\" nil nil \"body\")")))
+        (match (m/multipart-part-new "f" "x \"y\".txt" " text/plain " "z") ((res/Ok p) (m/multipart-part? p)) (_ nil))
+        (parts-pass? (cat "--B\r\nContent-Disposition: form-data; name=\"a\"; filename*=UTF-8''%C3%A9\r\nContent-Type: text/plain\r\n\r\nx\r\n"
+                          "--B\r\nX-Other:  v \r\n\r\n\r\n--B--"))
+        (equal (mp-text "multipart/form-data; boundary=X" (cat "--X\r\n" (rep "h" 257) ": 1\r\n\r\nv\r\n--X--")) "ERR")
+        (equal (mp-text "multipart/form-data; boundary=X" (cat "--X\r\n" (rep "h" 256) ": 1\r\n\r\nv\r\n--X--")) "-@-=v")
+        (equal (mp-text "multipart/form-data; boundary=X" "--X\r\n--x--a: 1\r\n\r\nv\r\n--X--") "ERR")
+        (equal (mp-text "multipart/form-data; boundary=x" "--x\r\n--X--a: 1\r\n\r\nv\r\n--x--") "-@-=v")
+        (match (reencode2 "multipart/form-data; boundary=x" "--x\r\n--X--a: 1\r\n\r\nv\r\n--x--" "x") ((res/Ok _) t) (_ nil))
+        (equal (mp-text "multipart/form-data; boundary=B" (cat "--B\na:" (rep "v" 16380) "\n\nbody\n--B--")) "ERR")
+        (match (reencode2 "multipart/form-data; boundary=B" (cat "--B\na:" (rep "v" 16377) "\n\nbody\n--B--") "B") ((res/Ok _) t) (_ nil)))
+      0)))
+
+;; Parses with ct, re-encodes with boundary b and requires the re-parse to return equal parts.
+(def- reencode2 ((ct str) (body str) (b str)) -> (res/Result str str)
+  (match (m/multipart-parse ct body)
+    ((res/Ok ps) (match (m/multipart-encode ps b)
+                   ((res/Ok wire) (match (m/multipart-parse ct wire) ((res/Ok qs) (if (equal qs ps) (res/Ok wire) (res/Err "different parts"))) ((res/Err e) (res/Err e))))
+                   ((res/Err e) (res/Err e))))
+    ((res/Err e) (res/Err e))))
 
 ;; Returns the success marker only after every section passes.
 (def main () -> str
   (let ((r (list (cons "media-types" (media-types)) (cons "accept" (accept)) (cons "dispositions" (dispositions))
-                 (cons "multipart" (multipart)) (cons "qp" (qp)) (cons "encoded-words" (encoded-words)) (cons "forged" (forged)) (cons "review" (review)))))
+                 (cons "multipart" (multipart)) (cons "qp" (qp)) (cons "encoded-words" (encoded-words)) (cons "forged" (forged)) (cons "review" (review)) (cons "opus-review" (opus-review)))))
     (report r)))
 
 ;; Names the first failing section and check index.

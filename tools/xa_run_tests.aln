@@ -1773,7 +1773,8 @@
                         "tests/exp_dns_test.aln" "tests/exp_dns_scale_test.aln"
                         "tests/exp_graphql_test.aln" "tests/exp_graphql_dos_time.aln"
                         "tests/exp_asn1_test.aln" "tests/exp_asn1_scale_test.aln"
-                        "tests/exp_sketch_test.aln" "tests/exp_sketch_scale_test.aln")))
+                        "tests/exp_sketch_test.aln" "tests/exp_sketch_scale_test.aln"
+                        "tests/exp_mime_test.aln" "tests/exp_mime_scale_test.aln")))
     (append src-fs
       (append tool-fs
         (append tool-shard-fs
