@@ -1,0 +1,179 @@
+;;; lib/exp/http1_chars.aln -- RFC 9110 character classes, ASCII case helpers, and byte scanners
+;;; Macro-free internal helper sub-module imported by lib/exp/http1.aln.
+
+(module exp.http1_chars
+  (export
+    digit? hex-val ows? field-byte? tchar? qdtext? all-tchar-loop token? all-vchar-loop
+    all-field-bytes-loop field-value? reason-phrase? ascii-ieq? span-ieq-lower? skip-ows
+    rskip-ows scan-tchars sub-ascii-lower find-byte-in version-prefix? all-cookie-octets-loop)
+
+  ;; ---------------------------------------------------------------------------
+  ;; RFC 9110 character classes and ASCII case-insensitive helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t when b is an ASCII decimal digit '0'..'9'.
+  (def digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Returns numeric value 0..15 of an ASCII hex digit, or -1 if invalid.
+  (def hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      (t -1)))
+
+  ;; Returns t when b is HTTP optional whitespace OWS (SP 0x20 or HTAB 0x09).
+  (def ows? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Returns t when b is visible US-ASCII VCHAR (0x21..0x7E).
+  (def- vchar? ((b i64)) -> bool
+    (and (fx>= b 33) (fx<= b 126)))
+
+  ;; Returns t when b is allowed inside an HTTP field-value or reason-phrase (HTAB, SP, VCHAR, or obs-text 0x80..0xFF).
+  (def field-byte? ((b i64)) -> bool
+    (or (fx= b 9)
+        (and (fx>= b 32) (fx<= b 126))
+        (fx>= b 128)))
+
+  ;; Returns t when b is an RFC 9110 section 5.6.2 token character (tchar).
+  (def tchar? ((b i64)) -> bool
+    (cond
+      ((and (fx>= b 97) (fx<= b 122)) t)
+      ((and (fx>= b 65) (fx<= b 90)) t)
+      ((and (fx>= b 48) (fx<= b 57)) t)
+      ((or (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
+           (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
+           (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)) t)
+      (t nil)))
+
+  ;; Returns t when b is a valid RFC 9110 qdtext byte inside a quoted-string.
+  (def qdtext? ((b i64)) -> bool
+    (or (fx= b 9) (fx= b 32) (fx= b 33)
+        (and (fx>= b 35) (fx<= b 91))
+        (and (fx>= b 93) (fx<= b 126))
+        (fx>= b 128)))
+
+  ;; Returns t when b is a valid RFC 6265 cookie-octet byte.
+  (def- cookie-octet? ((b i64)) -> bool
+    (or (fx= b 33)
+        (and (fx>= b 35) (fx<= b 43))
+        (and (fx>= b 45) (fx<= b 58))
+        (and (fx>= b 60) (fx<= b 91))
+        (and (fx>= b 93) (fx<= b 126))))
+
+  ;; Lowers an ASCII uppercase letter 'A'..'Z' to 'a'..'z', leaving all other bytes unchanged.
+  (def- ascii-lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Returns t when every byte in s[i .. end) satisfies tchar?.
+  (def all-tchar-loop ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((tchar? (byte s i)) (all-tchar-loop s (fx+ i 1) end))
+      (t nil)))
+
+  ;; Returns t when s is a valid non-empty RFC 9110 token (1*tchar).
+  (def token? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (all-tchar-loop s 0 n))))
+
+  ;; Returns t when every byte in s[i .. end) is VCHAR (0x21..0x7E).
+  (def all-vchar-loop ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((vchar? (byte s i)) (all-vchar-loop s (fx+ i 1) end))
+      (t nil)))
+
+  ;; Returns t when every byte in s[i .. end) satisfies field-byte? (zero CTL/CR/LF/NUL/DEL).
+  (def all-field-bytes-loop ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((field-byte? (byte s i)) (all-field-bytes-loop s (fx+ i 1) end))
+      (t nil)))
+
+  ;; Returns t when s contains only valid RFC 9110 header field-value bytes (no CR, LF, NUL, or CTLs).
+  (def field-value? ((s str)) -> bool
+    (all-field-bytes-loop s 0 (len s)))
+
+  ;; Returns t when s contains only valid RFC 9112 reason-phrase bytes (HTAB, SP, VCHAR, obs-text; no CTLs).
+  (def reason-phrase? ((s str)) -> bool
+    (all-field-bytes-loop s 0 (len s)))
+
+  ;; Returns t when slices a[0..n) and b[0..n) match under ASCII case-insensitive comparison.
+  (def- ascii-ieq-loop ((a str) (b str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (ascii-lower-byte (byte a i)) (ascii-lower-byte (byte b i)))
+       (ascii-ieq-loop a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; Returns t when strings a and b are equal ignoring ASCII letter case.
+  (def ascii-ieq? ((a str) (b str)) -> bool
+    (let ((n (len a)))
+      (and (fx= n (len b)) (ascii-ieq-loop a b 0 n))))
+
+  ;; Compares s[start .. end) against lowercase ASCII literal lit ignoring ASCII case.
+  (def- span-ieq-lower-loop ((s str) (start i64) (lit str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (ascii-lower-byte (byte s (fx+ start i))) (byte lit i))
+       (span-ieq-lower-loop s start lit (fx+ i 1) n))
+      (t nil)))
+
+  ;; Returns t when slice s[start .. end) matches lowercase ASCII literal lit case-insensitively.
+  (def span-ieq-lower? ((s str) (start i64) (end i64) (lit str)) -> bool
+    (let ((n (len lit)))
+      (and (fx= (fx- end start) n) (span-ieq-lower-loop s start lit 0 n))))
+
+  ;; Advances index i past leading OWS bytes within [i .. end).
+  (def skip-ows ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (ows? (byte s i)))
+      (skip-ows s (fx+ i 1) end)
+      i))
+
+  ;; Moves index end backward past trailing OWS bytes within [start .. end).
+  (def rskip-ows ((s str) (start i64) (end i64)) -> i64
+    (if (and (fx> end start) (ows? (byte s (fx- end 1))))
+      (rskip-ows s start (fx- end 1))
+      end))
+
+  ;; Advances index i past RFC 9110 tchar bytes within [i .. end).
+  (def scan-tchars ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (tchar? (byte s i)))
+      (scan-tchars s (fx+ i 1) end)
+      i))
+
+  ;; Returns an ASCII lowercase copy of s[start .. end).
+  (def sub-ascii-lower ((s str) (start i64) (end i64)) -> str
+    (string-downcase (sub s start end)))
+
+  ;; Finds first occurrence of target byte in s[i .. end), or -1 if absent, never scanning past end.
+  (def find-byte-in ((s str) (i i64) (end i64) (target i64)) -> i64
+    (cond
+      ((fx>= i end) -1)
+      ((fx= (byte s i) target) i)
+      (t (find-byte-in s (fx+ i 1) end target))))
+
+  ;; Returns t when raw[start .. end) is a byte-for-byte prefix of lit.
+  (def- prefix-eq-loop ((raw str) (start i64) (i i64) (plen i64) (lit str)) -> bool
+    (cond
+      ((fx>= i plen) t)
+      ((fx= (byte raw (fx+ start i)) (byte lit i))
+       (prefix-eq-loop raw start (fx+ i 1) plen lit))
+      (t nil)))
+
+  ;; Returns t when raw[start .. end) is a valid prefix of "HTTP/1.1" or "HTTP/1.0".
+  (def version-prefix? ((raw str) (start i64) (end i64)) -> bool
+    (let ((plen (fx- end start)))
+      (and (fx<= plen 8)
+           (or (prefix-eq-loop raw start 0 plen "HTTP/1.1")
+               (prefix-eq-loop raw start 0 plen "HTTP/1.0")))))
+
+  ;; Returns t when every byte in s[i .. end) is an RFC 6265 cookie-octet.
+  (def all-cookie-octets-loop ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((cookie-octet? (byte s i)) (all-cookie-octets-loop s (fx+ i 1) end))
+      (t nil))))

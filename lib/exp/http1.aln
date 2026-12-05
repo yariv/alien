@@ -76,6 +76,8 @@
           http-parse-cache-control http-parse-byte-range http-resolve-byte-range)
 
   (import result :as res)
+  (import exp.http1_chars :as ch)
+  (import exp.http1_scan :as sc)
 
   ;; Sequential Result binder: binds each (var expr) to the res/Ok payload of expr in order and passes the first
   ;; res/Err payload to the constructor on-err; expands to the nested match forms it replaces.
@@ -290,143 +292,17 @@
   ;; RFC 9110 character classes and ASCII case-insensitive helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns t when b is an ASCII decimal digit '0'..'9'.
-  (def- digit? ((b i64)) -> bool
-    (and (fx>= b 48) (fx<= b 57)))
-
-  ;; Returns numeric value 0..15 of an ASCII hex digit, or -1 if invalid.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      (t -1)))
-
-  ;; Returns t when b is HTTP optional whitespace OWS (SP 0x20 or HTAB 0x09).
-  (def- ows? ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9)))
-
-  ;; Returns t when b is visible US-ASCII VCHAR (0x21..0x7E).
-  (def- vchar? ((b i64)) -> bool
-    (and (fx>= b 33) (fx<= b 126)))
-
-  ;; Returns t when b is allowed inside an HTTP field-value or reason-phrase (HTAB, SP, VCHAR, or obs-text 0x80..0xFF).
-  (def- field-byte? ((b i64)) -> bool
-    (or (fx= b 9)
-        (and (fx>= b 32) (fx<= b 126))
-        (fx>= b 128)))
-
-  ;; Returns t when b is an RFC 9110 section 5.6.2 token character (tchar).
-  (def- tchar? ((b i64)) -> bool
-    (cond
-      ((and (fx>= b 97) (fx<= b 122)) t)
-      ((and (fx>= b 65) (fx<= b 90)) t)
-      ((and (fx>= b 48) (fx<= b 57)) t)
-      ((or (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
-           (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
-           (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)) t)
-      (t nil)))
-
-  ;; Returns t when b is a valid RFC 9110 qdtext byte inside a quoted-string.
-  (def- qdtext? ((b i64)) -> bool
-    (or (fx= b 9) (fx= b 32) (fx= b 33)
-        (and (fx>= b 35) (fx<= b 91))
-        (and (fx>= b 93) (fx<= b 126))
-        (fx>= b 128)))
-
-  ;; Returns t when b is a valid RFC 6265 cookie-octet byte.
-  (def- cookie-octet? ((b i64)) -> bool
-    (or (fx= b 33)
-        (and (fx>= b 35) (fx<= b 43))
-        (and (fx>= b 45) (fx<= b 58))
-        (and (fx>= b 60) (fx<= b 91))
-        (and (fx>= b 93) (fx<= b 126))))
-
-  ;; Lowers an ASCII uppercase letter 'A'..'Z' to 'a'..'z', leaving all other bytes unchanged.
-  (def- ascii-lower-byte ((b i64)) -> i64
-    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-
-  ;; Returns t when every byte in s[i .. end) satisfies tchar?.
-  (def- all-tchar-loop ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) t)
-      ((tchar? (byte s i)) (all-tchar-loop s (fx+ i 1) end))
-      (t nil)))
-
   ;; Returns t when s is a valid non-empty RFC 9110 token (1*tchar).
   (def http-token? ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx> n 0) (all-tchar-loop s 0 n))))
-
-  ;; Returns t when every byte in s[i .. end) is VCHAR (0x21..0x7E).
-  (def- all-vchar-loop ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) t)
-      ((vchar? (byte s i)) (all-vchar-loop s (fx+ i 1) end))
-      (t nil)))
-
-  ;; Returns t when every byte in s[i .. end) satisfies field-byte? (zero CTL/CR/LF/NUL/DEL).
-  (def- all-field-bytes-loop ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) t)
-      ((field-byte? (byte s i)) (all-field-bytes-loop s (fx+ i 1) end))
-      (t nil)))
+    (ch/token? s))
 
   ;; Returns t when s contains only valid RFC 9110 header field-value bytes (no CR, LF, NUL, or CTLs).
   (def http-field-value? ((s str)) -> bool
-    (all-field-bytes-loop s 0 (len s)))
+    (ch/field-value? s))
 
   ;; Returns t when s contains only valid RFC 9112 reason-phrase bytes (HTAB, SP, VCHAR, obs-text; no CTLs).
   (def http-reason-phrase? ((s str)) -> bool
-    (all-field-bytes-loop s 0 (len s)))
-
-  ;; Returns t when slices a[0..n) and b[0..n) match under ASCII case-insensitive comparison.
-  (def- ascii-ieq-loop ((a str) (b str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fx= (ascii-lower-byte (byte a i)) (ascii-lower-byte (byte b i)))
-       (ascii-ieq-loop a b (fx+ i 1) n))
-      (t nil)))
-
-  ;; Returns t when strings a and b are equal ignoring ASCII letter case.
-  (def- ascii-ieq? ((a str) (b str)) -> bool
-    (let ((n (len a)))
-      (and (fx= n (len b)) (ascii-ieq-loop a b 0 n))))
-
-  ;; Compares s[start .. end) against lowercase ASCII literal lit ignoring ASCII case.
-  (def- span-ieq-lower-loop ((s str) (start i64) (lit str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fx= (ascii-lower-byte (byte s (fx+ start i))) (byte lit i))
-       (span-ieq-lower-loop s start lit (fx+ i 1) n))
-      (t nil)))
-
-  ;; Returns t when slice s[start .. end) matches lowercase ASCII literal lit case-insensitively.
-  (def- span-ieq-lower? ((s str) (start i64) (end i64) (lit str)) -> bool
-    (let ((n (len lit)))
-      (and (fx= (fx- end start) n) (span-ieq-lower-loop s start lit 0 n))))
-
-  ;; Advances index i past leading OWS bytes within [i .. end).
-  (def- skip-ows ((s str) (i i64) (end i64)) -> i64
-    (if (and (fx< i end) (ows? (byte s i)))
-      (skip-ows s (fx+ i 1) end)
-      i))
-
-  ;; Moves index end backward past trailing OWS bytes within [start .. end).
-  (def- rskip-ows ((s str) (start i64) (end i64)) -> i64
-    (if (and (fx> end start) (ows? (byte s (fx- end 1))))
-      (rskip-ows s start (fx- end 1))
-      end))
-
-  ;; Advances index i past RFC 9110 tchar bytes within [i .. end).
-  (def- scan-tchars ((s str) (i i64) (end i64)) -> i64
-    (if (and (fx< i end) (tchar? (byte s i)))
-      (scan-tchars s (fx+ i 1) end)
-      i))
-
-  ;; Returns an ASCII lowercase copy of s[start .. end).
-  (def- sub-ascii-lower ((s str) (start i64) (end i64)) -> str
-    (string-downcase (sub s start end)))
+    (ch/reason-phrase? s))
 
   ;; ---------------------------------------------------------------------------
   ;; Strict CRLF line scanning and RFC 9112 Host / TE / CL / Connection validators
@@ -438,13 +314,6 @@
     (LineIncomplete)
     (LineErr (msg str)))
 
-  ;; Finds first occurrence of target byte in s[i .. end), or -1 if absent, never scanning past end.
-  (def- find-byte-in ((s str) (i i64) (end i64) (target i64)) -> i64
-    (cond
-      ((fx>= i end) -1)
-      ((fx= (byte s i) target) i)
-      (t (find-byte-in s (fx+ i 1) end target))))
-
   ;; Single-pass strict CRLF scanner over raw[p .. scan-hi), rejecting bare LF, bare CR, and forbidden CTL/NUL bytes.
   (def- scan-line-loop ((raw str) (p i64) (scan-hi i64) (n i64) (i i64)
                         (max-line i64) (hdr-limit i64) (line-le-hdr bool)) -> LineScan
@@ -454,7 +323,7 @@
          (let ((nb (byte raw scan-hi)))
            (cond
              ((fx= nb 10) (LineErr "http1: bare LF not allowed"))
-             ((and (not (fx= nb 13)) (not (field-byte? nb)))
+             ((and (not (fx= nb 13)) (not (ch/field-byte? nb)))
               (LineErr "http1: invalid control character"))
              (t (LineErr (if line-le-hdr
                            "http1: line exceeds max-line-bytes"
@@ -470,120 +339,8 @@
              ((fx>= (fx+ p 1) n) (LineIncomplete))
              ((fx= (byte raw (fx+ p 1)) 10) (LineOk p (fx+ p 2)))
              (t (LineErr "http1: bare CR not allowed"))))
-          ((not (field-byte? b)) (LineErr "http1: invalid control character"))
+          ((not (ch/field-byte? b)) (LineErr "http1: invalid control character"))
           (t (scan-line-loop raw (fx+ p 1) scan-hi n i max-line hdr-limit line-le-hdr))))))
-
-  ;; Returns t when raw[start .. end) is a byte-for-byte prefix of lit.
-  (def- prefix-eq-loop ((raw str) (start i64) (i i64) (plen i64) (lit str)) -> bool
-    (cond
-      ((fx>= i plen) t)
-      ((fx= (byte raw (fx+ start i)) (byte lit i))
-       (prefix-eq-loop raw start (fx+ i 1) plen lit))
-      (t nil)))
-
-  ;; Returns t when raw[start .. end) is a valid prefix of "HTTP/1.1" or "HTTP/1.0".
-  (def- http-version-prefix? ((raw str) (start i64) (end i64)) -> bool
-    (let ((plen (fx- end start)))
-      (and (fx<= plen 8)
-           (or (prefix-eq-loop raw start 0 plen "HTTP/1.1")
-               (prefix-eq-loop raw start 0 plen "HTTP/1.0")))))
-
-  ;; Rejects decidably invalid incomplete request-line prefixes before CRLF arrives.
-  (def- check-req-line-prefix ((raw str) (n i64)) -> (res/Result bool str)
-    (if (fx= n 0)
-      (res/Ok t)
-      (let* ((has-cr (fx= (byte raw (fx- n 1)) 13))
-             (end (if has-cr (fx- n 1) n)))
-        (if (fx= end 0)
-          (res/Err "http1: empty request line")
-          (let ((sp1 (find-byte-in raw 0 end 32)))
-            (cond
-              ((fx= sp1 0) (res/Err "http1: invalid request line"))
-              ((fx< sp1 0)
-               (cond
-                 ((not (all-tchar-loop raw 0 end)) (res/Err "http1: invalid HTTP method token"))
-                 (has-cr (res/Err "http1: invalid request line"))
-                 (t (res/Ok t))))
-              ((not (all-tchar-loop raw 0 sp1)) (res/Err "http1: invalid HTTP method token"))
-              (t
-               (let* ((tstart (fx+ sp1 1))
-                      (sp2 (find-byte-in raw tstart end 32)))
-                 (cond
-                   ((fx= sp2 tstart) (res/Err "http1: missing or empty request target"))
-                   ((fx< sp2 0)
-                    (cond
-                      ((not (all-vchar-loop raw tstart end))
-                       (res/Err "http1: invalid character in request target"))
-                      (has-cr (res/Err "http1: invalid request line"))
-                      (t (res/Ok t))))
-                   ((not (all-vchar-loop raw tstart sp2))
-                    (res/Err "http1: invalid character in request target"))
-                   (t
-                    (let* ((vstart (fx+ sp2 1))
-                           (vlen (fx- end vstart)))
-                      (cond
-                        ((not (http-version-prefix? raw vstart end))
-                         (res/Err "http1: unsupported or malformed HTTP version"))
-                        ((and has-cr (not (fx= vlen 8)))
-                         (res/Err "http1: unsupported or malformed HTTP version"))
-                        (t (res/Ok t))))))))))))))
-
-  ;; Rejects decidably invalid incomplete status-line prefixes before CRLF arrives.
-  (def- check-status-line-prefix ((raw str) (n i64)) -> (res/Result bool str)
-    (if (fx= n 0)
-      (res/Ok t)
-      (let* ((has-cr (fx= (byte raw (fx- n 1)) 13))
-             (end (if has-cr (fx- n 1) n))
-             (vend (if (fx< end 8) end 8)))
-        (cond
-          ((and has-cr (fx< end 12)) (res/Err "http1: malformed status line"))
-          ((not (http-version-prefix? raw 0 vend))
-           (res/Err "http1: unsupported or malformed HTTP version"))
-          ((and (fx> end 8) (not (fx= (byte raw 8) 32)))
-           (res/Err "http1: expected single space after HTTP version"))
-          ((and (fx> end 9) (or (fx< (byte raw 9) 49) (fx> (byte raw 9) 53)))
-           (res/Err "http1: HTTP status code out of 100..599 range"))
-          ((and (fx> end 10) (not (digit? (byte raw 10))))
-           (res/Err "http1: non-digit HTTP status code"))
-          ((and (fx> end 11) (not (digit? (byte raw 11))))
-           (res/Err "http1: non-digit HTTP status code"))
-          ((and (fx> end 12) (not (fx= (byte raw 12) 32)))
-           (res/Err "http1: expected space after status code"))
-          (t (res/Ok t))))))
-
-  ;; Scans an incomplete header-name prefix (before any ':'), rejecting whitespace and non-tchar bytes immediately.
-  (def- check-hname-prefix-loop ((raw str) (i i64) (end i64)) -> (res/Result bool str)
-    (if (fx>= i end)
-      (res/Ok t)
-      (let ((b (byte raw i)))
-        (cond
-          ((ows? b) (res/Err "http1: whitespace before colon in header name"))
-          ((not (tchar? b)) (res/Err "http1: invalid character in header name"))
-          (t (check-hname-prefix-loop raw (fx+ i 1) end))))))
-
-  ;; Rejects decidably invalid incomplete header or trailer line prefixes (obs-fold, bad name, missing colon before CR).
-  (def- check-hdr-line-prefix ((raw str) (i i64) (n i64)) -> (res/Result bool str)
-    (if (fx>= i n)
-      (res/Ok t)
-      (let ((b0 (byte raw i)))
-        (cond
-          ((and (fx= (fx+ i 1) n) (fx= b0 13)) (res/Ok t))
-          ((ows? b0) (res/Err "http1: obs-fold header continuation not allowed"))
-          ((fx= b0 58) (res/Err "http1: empty header name"))
-          (t
-           (let* ((has-cr (fx= (byte raw (fx- n 1)) 13))
-                  (end (if has-cr (fx- n 1) n))
-                  (col (find-byte-in raw i end 58)))
-             (cond
-               ((fx>= col 0)
-                (cond
-                  ((ows? (byte raw (fx- col 1)))
-                   (res/Err "http1: whitespace before colon in header name"))
-                  ((not (all-tchar-loop raw i col))
-                   (res/Err "http1: invalid character in header name"))
-                  (t (res/Ok t))))
-               (has-cr (res/Err "http1: missing colon in header line"))
-               (t (check-hname-prefix-loop raw i end)))))))))
 
   ;; Scans one strict CRLF-terminated line starting at i within [i .. n), enforcing max-line and hdr-limit.
   ;; Rejects bare LF, bare CR followed by non-LF, and lines that provably exceed either cap before terminating.
@@ -599,114 +356,13 @@
                (scan-hi (if (fx< cand-hi n) cand-hi n)))
           (scan-line-loop raw i scan-hi n i max-line hdr-limit (fx<= line-max-cr hdr-max-cr))))))
 
-  ;; Validates port digits s[i .. end) as a non-empty decimal integer in 0..65535.
-  (def- valid-port-loop ((s str) (i i64) (end i64) (acc i64)) -> bool
-    (if (fx>= i end)
-      (fx<= acc 65535)
-      (let ((b (byte s i)))
-        (if (digit? b)
-          (let ((next (fx+ (fx* acc 10) (fx- b 48))))
-            (if (fx> next 65535) nil (valid-port-loop s (fx+ i 1) end next)))
-          nil))))
-
-  ;; Returns t when b is allowed inside an RFC 3986 reg-name/IPv4 host (unreserved, sub-delims, or pct-encoded).
-  (def- reg-host-byte? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)
-        (fx= b 33) (fx= b 36) (fx= b 38) (fx= b 39)
-        (fx= b 40) (fx= b 41) (fx= b 42) (fx= b 43)
-        (fx= b 44) (fx= b 59) (fx= b 61)))
-
-  ;; Validates reg-name / IPv4 host bytes s[i .. end), checking any %XX percent-escapes strictly.
-  (def- valid-reg-host-loop ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let ((b (byte s i)))
-        (cond
-          ((reg-host-byte? b) (valid-reg-host-loop s (fx+ i 1) end))
-          ((fx= b 37)
-           (if (and (fx<= (fx+ i 3) end)
-                    (fx>= (hex-val (byte s (fx+ i 1))) 0)
-                    (fx>= (hex-val (byte s (fx+ i 2))) 0))
-             (valid-reg-host-loop s (fx+ i 3) end)
-             nil))
-          (t nil)))))
-
-  ;; Returns t when b is allowed inside an IP-literal host "[...]" (hex, ':', '.', unreserved, sub-delims, or '%').
-  (def- ip-lit-byte? ((b i64)) -> bool
-    (or (reg-host-byte? b) (fx= b 58) (fx= b 37)))
-
-  ;; Validates bytes inside an IP-literal host "[...]" over s[i .. end), rejecting malformed % escapes.
-  (def- valid-ip-lit-loop ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 37)
-           (if (and (fx<= (fx+ i 3) end)
-                    (fx>= (hex-val (byte s (fx+ i 1))) 0)
-                    (fx>= (hex-val (byte s (fx+ i 2))) 0))
-             (valid-ip-lit-loop s (fx+ i 3) end)
-             nil))
-          ((ip-lit-byte? b) (valid-ip-lit-loop s (fx+ i 1) end))
-          (t nil)))))
-
-  ;; Validates an RFC 9110 section 7.2 Host header value (empty, reg-name[:port], or [IP-literal][:port]).
-  ;; Rejects userinfo ('@'), paths ('/'), whitespace, CTLs, unclosed brackets, and invalid/out-of-range ports.
-  (def- valid-host-value? ((s str)) -> bool
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) t)
-        ((fx= (byte s 0) 91)
-         (let ((rb (find-byte-in s 1 n 93)))
-           (cond
-             ((fx<= rb 1) nil)
-             ((not (valid-ip-lit-loop s 1 rb)) nil)
-             ((fx= (fx+ rb 1) n) t)
-             ((and (fx< (fx+ rb 2) n) (fx= (byte s (fx+ rb 1)) 58))
-              (valid-port-loop s (fx+ rb 2) n 0))
-             (t nil))))
-        (t
-         (let ((col (find-byte-in s 0 n 58)))
-           (cond
-             ((fx< col 0) (valid-reg-host-loop s 0 n))
-             ((fx= col 0) nil)
-             ((fx= (fx+ col 1) n) nil)
-             (t (and (valid-reg-host-loop s 0 col)
-                     (valid-port-loop s (fx+ col 1) n 0)))))))))
-
-  ;; Parses a strict decimal integer (1*DIGIT) in s[start .. end) bounded by max-val, rejecting signs and overflow.
-  (def- parse-uint-bounded-loop ((s str) (i i64) (end i64) (acc i64) (max-val i64)
-                                 (ovf-msg str) (bad-msg str)) -> (res/Result i64 str)
-    (if (fx>= i end)
-      (res/Ok acc)
-      (let ((b (byte s i)))
-        (if (not (digit? b))
-          (res/Err bad-msg)
-          (let ((d (fx- b 48))
-                (lim (fx/ max-val 10)))
-            (if (or (fx> acc lim)
-                    (and (fx= acc lim) (fx> d (fx- max-val (fx* lim 10)))))
-              (res/Err ovf-msg)
-              (parse-uint-bounded-loop s (fx+ i 1) end (fx+ (fx* acc 10) d) max-val ovf-msg bad-msg)))))))
-
-  ;; Parses a strict decimal Content-Length item s[start .. end) (1*DIGIT) up to fixnum max (2^60 - 1).
-  (def- parse-cl-item ((s str) (start i64) (end i64)) -> (res/Result i64 str)
-    (if (fx>= start end)
-      (res/Err "http1: empty Content-Length value")
-      (parse-uint-bounded-loop s start end 0 1152921504606846975
-                               "http1: Content-Length integer overflow"
-                               "http1: invalid Content-Length digit")))
-
   ;; Parses a comma-separated Content-Length field value, requiring every element to be identical valid 1*DIGIT.
   (def- parse-cl-field-loop ((s str) (i i64) (n i64) (cur (res/Option i64))) -> (res/Result i64 str)
-    (let* ((comma (find-byte-in s i n 44))
+    (let* ((comma (ch/find-byte-in s i n 44))
            (seg-end (if (fx< comma 0) n comma))
-           (a (skip-ows s i seg-end))
-           (b (rskip-ows s a seg-end)))
-      (ok-let ((v (parse-cl-item s a b)))
+           (a (ch/skip-ows s i seg-end))
+           (b (ch/rskip-ows s a seg-end)))
+      (ok-let ((v (sc/parse-cl-item s a b)))
         (let ((ok-cur (match cur
                         ((res/None) t)
                         ((res/Some prev) (fx= prev v)))))
@@ -715,60 +371,6 @@
              (res/Err "http1: conflicting duplicate Content-Length values"))
             ((fx< comma 0) (res/Ok v))
             (t (parse-cl-field-loop s (fx+ comma 1) n (res/Some v))))))))
-
-  ;; Returns t when slice s[a .. b) is a recognized RFC 9112 transfer-coding token (case-insensitive).
-  (def- known-transfer-coding? ((s str) (a i64) (b i64)) -> bool
-    (or (span-ieq-lower? s a b "chunked")
-        (span-ieq-lower? s a b "gzip")
-        (span-ieq-lower? s a b "deflate")
-        (span-ieq-lower? s a b "compress")
-        (span-ieq-lower? s a b "x-gzip")))
-
-  ;; Validates comma-separated transfer-coding items in one Transfer-Encoding header, tracking chunked count and finality.
-  ;; State pair is (chunked-count . last-was-chunked?).
-  (def- parse-te-field-loop ((s str) (i i64) (n i64) (chunked-cnt i64)
-                             (last-chunked bool)) -> (res/Result (pair i64 bool) str)
-    (let* ((comma (find-byte-in s i n 44))
-           (seg-end (if (fx< comma 0) n comma))
-           (a (skip-ows s i seg-end))
-           (b (rskip-ows s a seg-end)))
-      (cond
-        ((fx>= a b) (res/Err "http1: empty Transfer-Encoding element"))
-        ((not (all-tchar-loop s a b))
-         (res/Err "http1: invalid Transfer-Encoding token"))
-        ((not (known-transfer-coding? s a b))
-         (res/Err "http1: unknown Transfer-Encoding coding"))
-        (t
-         (let* ((is-ch (span-ieq-lower? s a b "chunked"))
-                (cnt2 (if is-ch (fx+ chunked-cnt 1) chunked-cnt)))
-           (cond
-             ((fx> cnt2 1) (res/Err "http1: duplicate chunked in Transfer-Encoding"))
-             ((and (fx= chunked-cnt 1) (not is-ch))
-              (res/Err "http1: chunked must be final Transfer-Encoding"))
-             ((fx< comma 0) (res/Ok (cons cnt2 is-ch)))
-             (t (parse-te-field-loop s (fx+ comma 1) n cnt2 is-ch))))))))
-
-  ;; Scans a Connection header value for ASCII case-insensitive 'close' or 'keep-alive' tokens.
-  ;; Returns updated (has-close? . has-keep-alive?) pair, rejecting non-tchar garbage tokens.
-  (def- scan-connection-loop ((s str) (i i64) (n i64) (has-close bool)
-                              (has-ka bool)) -> (res/Result (pair bool bool) str)
-    (let* ((comma (find-byte-in s i n 44))
-           (seg-end (if (fx< comma 0) n comma))
-           (a (skip-ows s i seg-end))
-           (b (rskip-ows s a seg-end)))
-      (cond
-        ((fx>= a b)
-         (if (fx< comma 0)
-           (res/Ok (cons has-close has-ka))
-           (scan-connection-loop s (fx+ comma 1) n has-close has-ka)))
-        ((not (all-tchar-loop s a b))
-         (res/Err "http1: invalid token in Connection header"))
-        (t
-         (let ((c2 (or has-close (span-ieq-lower? s a b "close")))
-               (k2 (or has-ka (span-ieq-lower? s a b "keep-alive"))))
-           (if (fx< comma 0)
-             (res/Ok (cons c2 k2))
-             (scan-connection-loop s (fx+ comma 1) n c2 k2)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Header block parser and framing semantics validator
@@ -793,25 +395,6 @@
     (HdrBlockIncomplete)
     (HdrBlockErr (msg str)))
 
-  ;; Parses one strict header line raw[i .. line-end) into (name . trimmed-value), rejecting obs-fold and CTLs.
-  (def- parse-header-line ((raw str) (i i64) (line-end i64)) -> (res/Result (pair str str) str)
-    (if (and (fx< i line-end) (ows? (byte raw i)))
-      (res/Err "http1: obs-fold header continuation not allowed")
-      (let ((col (find-byte-in raw i line-end 58)))
-        (cond
-          ((fx< col 0) (res/Err "http1: missing colon in header line"))
-          ((fx= col i) (res/Err "http1: empty header name"))
-          ((ows? (byte raw (fx- col 1)))
-           (res/Err "http1: whitespace before colon in header name"))
-          ((not (all-tchar-loop raw i col))
-           (res/Err "http1: invalid character in header name"))
-          ((not (all-field-bytes-loop raw (fx+ col 1) line-end))
-           (res/Err "http1: invalid control character in header value"))
-          (t
-           (let* ((vs (skip-ows raw (fx+ col 1) line-end))
-                  (ve (rskip-ows raw vs line-end)))
-             (res/Ok (cons (sub raw i col) (sub raw vs ve)))))))))
-
   ;; Self-call of parse-headers-loop on the line after the current header kv, with the named state overridden.
   (defmacro next-header (&rest overrides)
     (list 'rebuild 'parse-headers-loop overrides
@@ -827,7 +410,7 @@
                             (host-cnt i64) (has-te bool) (te-ch i64) (te-last bool)
                             (cl (res/Option i64)) (c-close bool) (c-ka bool)) -> HdrBlockRes
     (match (scan-line raw i n (httpopts-max-line-bytes opts) hdr-limit)
-      ((LineIncomplete) (ok-let-or HdrBlockErr ((_ (check-hdr-line-prefix raw i n))) (HdrBlockIncomplete)))
+      ((LineIncomplete) (ok-let-or HdrBlockErr ((_ (sc/check-hdr-line-prefix raw i n))) (HdrBlockIncomplete)))
       ((LineErr m) (HdrBlockErr m))
       ((LineOk le next)
        (let ((cnt2 (fx+ cnt 1)))
@@ -836,16 +419,16 @@
             (HdrBlockOk (make-parsedheaders (reverse acc) next cnt host-cnt has-te te-ch te-last cl c-close c-ka)))
            ((fx> cnt2 (httpopts-max-headers opts)) (HdrBlockErr "http1: header count exceeds max-headers"))
            (t
-            (ok-let-or HdrBlockErr ((kv (parse-header-line raw i le)))
+            (ok-let-or HdrBlockErr ((kv (sc/parse-header-line raw i le)))
               (let ((name (car kv))
                     (val (cdr kv)))
                 (cond
-                  ((ascii-ieq? name "host")
+                  ((ch/ascii-ieq? name "host")
                    (cond
                      ((and is-req (fx>= host-cnt 1)) (HdrBlockErr "http1: duplicate Host header"))
-                     ((and is-req (not (valid-host-value? val))) (HdrBlockErr "http1: invalid Host header value"))
+                     ((and is-req (not (sc/valid-host-value? val))) (HdrBlockErr "http1: invalid Host header value"))
                      (t (next-header (host-cnt (fx+ host-cnt 1))))))
-                  ((ascii-ieq? name "content-length")
+                  ((ch/ascii-ieq? name "content-length")
                    (cond
                      (forbid-cl-te (HdrBlockErr "http1: Content-Length not allowed in 1xx or 204 response"))
                      (has-te (HdrBlockErr "http1: conflicting Transfer-Encoding and Content-Length headers"))
@@ -854,16 +437,16 @@
                         (if (and check-cl-cap (fx> cl-val (httpopts-max-body-bytes opts)))
                           (HdrBlockErr "http1: Content-Length exceeds max-body-bytes")
                           (next-header (cl (res/Some cl-val))))))))
-                  ((ascii-ieq? name "transfer-encoding")
+                  ((ch/ascii-ieq? name "transfer-encoding")
                    (cond
                      (is-http10 (HdrBlockErr "http1: Transfer-Encoding not allowed in HTTP/1.0"))
                      (forbid-cl-te (HdrBlockErr "http1: Transfer-Encoding not allowed in 1xx or 204 response"))
                      ((res/some-p cl) (HdrBlockErr "http1: conflicting Transfer-Encoding and Content-Length headers"))
                      (t
-                      (ok-let-or HdrBlockErr ((pair-te (parse-te-field-loop val 0 (len val) te-ch te-last)))
+                      (ok-let-or HdrBlockErr ((pair-te (sc/parse-te-field-loop val 0 (len val) te-ch te-last)))
                         (next-header (has-te t) (te-ch (car pair-te)) (te-last (cdr pair-te)))))))
-                  ((ascii-ieq? name "connection")
-                   (ok-let-or HdrBlockErr ((pair-c (scan-connection-loop val 0 (len val) c-close c-ka)))
+                  ((ch/ascii-ieq? name "connection")
+                   (ok-let-or HdrBlockErr ((pair-c (sc/scan-connection-loop val 0 (len val) c-close c-ka)))
                      (next-header (c-close (car pair-c)) (c-ka (cdr pair-c)))))
                   (t (next-header)))))))))))
 
@@ -879,116 +462,38 @@
   ;; Quoted-string scanner and strict RFC 9112 chunked transfer-coding codec
   ;; ---------------------------------------------------------------------------
 
-  ;; Scans an RFC 9110 quoted-string starting at opening DQUOTE raw[i], returning index after closing DQUOTE.
-  (def- scan-quoted-string ((raw str) (i i64) (end i64)) -> (res/Result i64 str)
-    (if (or (fx>= i end) (not (fx= (byte raw i) 34)))
-      (res/Err "http1: expected quoted-string")
-      (scan-quoted-loop raw (fx+ i 1) end)))
-
-  ;; Advances inside a quoted-string, validating qdtext and quoted-pair escapes while rejecting CTLs.
-  (def- scan-quoted-loop ((raw str) (i i64) (end i64)) -> (res/Result i64 str)
-    (if (fx>= i end)
-      (res/Err "http1: unterminated quoted-string")
-      (let ((b (byte raw i)))
-        (cond
-          ((fx= b 34) (res/Ok (fx+ i 1)))
-          ((fx= b 92)
-           (cond
-             ((fx>= (fx+ i 1) end)
-              (res/Err "http1: dangling escape in quoted-string"))
-             ((field-byte? (byte raw (fx+ i 1)))
-              (scan-quoted-loop raw (fx+ i 2) end))
-             (t (res/Err "http1: invalid escaped character in quoted-string"))))
-          ((qdtext? b) (scan-quoted-loop raw (fx+ i 1) end))
-          (t (res/Err "http1: invalid character in quoted-string"))))))
-
-  ;; Decodes an RFC 9110 quoted-string starting at raw[i], returning (decoded-str . index-after-quote).
-  (def- parse-quoted-string ((raw str) (i i64) (end i64)) -> (res/Result (pair str i64) str)
-    (if (or (fx>= i end) (not (fx= (byte raw i) 34)))
-      (res/Err "http1: expected quoted-string")
-      (parse-quoted-loop raw (fx+ i 1) end (fx+ i 1) nil)))
-
-  ;; Unescapes quoted-string slices in O(N), accumulating raw runs between backslash escapes.
-  (def- parse-quoted-loop ((raw str) (i i64) (end i64) (run-start i64)
-                           (acc (list str))) -> (res/Result (pair str i64) str)
-    (if (fx>= i end)
-      (res/Err "http1: unterminated quoted-string")
-      (let ((b (byte raw i)))
-        (cond
-          ((fx= b 34)
-           (let ((acc2 (if (fx> i run-start) (cons (sub raw run-start i) acc) acc)))
-             (res/Ok (cons (bytes-concat (reverse acc2)) (fx+ i 1)))))
-          ((fx= b 92)
-           (if (fx>= (fx+ i 1) end)
-             (res/Err "http1: dangling escape in quoted-string")
-             (let ((eb (byte raw (fx+ i 1))))
-               (if (not (field-byte? eb))
-                 (res/Err "http1: invalid escaped character in quoted-string")
-                 (let* ((acc1 (if (fx> i run-start) (cons (sub raw run-start i) acc) acc))
-                        (acc2 (cons (bytes-byte eb) acc1)))
-                   (parse-quoted-loop raw (fx+ i 2) end (fx+ i 2) acc2))))))
-          ((qdtext? b) (parse-quoted-loop raw (fx+ i 1) end run-start acc))
-          (t (res/Err "http1: invalid character in quoted-string"))))))
-
   ;; Validates RFC 9112 section 7.1.1 chunk-ext syntax *( BWS ";" BWS name [ BWS "=" BWS val ] ) on raw[i .. le).
   (def- parse-chunk-ext-loop ((raw str) (i i64) (le i64)) -> (res/Result bool str)
     (if (fx>= i le)
       (res/Ok t)
-      (let ((p (skip-ows raw i le)))
+      (let ((p (ch/skip-ows raw i le)))
         (cond
           ((fx>= p le) (res/Err "http1: trailing whitespace in chunk header"))
           ((not (fx= (byte raw p) 59)) (res/Err "http1: invalid syntax in chunk header"))
           (t
-           (let* ((p1 (skip-ows raw (fx+ p 1) le))
-                  (p2 (scan-tchars raw p1 le)))
+           (let* ((p1 (ch/skip-ows raw (fx+ p 1) le))
+                  (p2 (ch/scan-tchars raw p1 le)))
              (cond
                ((fx= p2 p1) (res/Err "http1: empty chunk extension name"))
                ((fx>= p2 le) (res/Ok t))
                (t
-                (let ((p3 (skip-ows raw p2 le)))
+                (let ((p3 (ch/skip-ows raw p2 le)))
                   (cond
                     ((fx>= p3 le) (res/Err "http1: trailing whitespace in chunk extension"))
                     ((fx= (byte raw p3) 59) (parse-chunk-ext-loop raw p3 le))
                     ((fx= (byte raw p3) 61)
-                     (let ((p4 (skip-ows raw (fx+ p3 1) le)))
+                     (let ((p4 (ch/skip-ows raw (fx+ p3 1) le)))
                        (cond
                          ((fx>= p4 le) (res/Err "http1: missing chunk extension value"))
                          ((fx= (byte raw p4) 34)
-                          (ok-let ((p5 (scan-quoted-string raw p4 le)))
+                          (ok-let ((p5 (sc/scan-quoted-string raw p4 le)))
                             (parse-chunk-ext-loop raw p5 le)))
                          (t
-                          (let ((p5 (scan-tchars raw p4 le)))
+                          (let ((p5 (ch/scan-tchars raw p4 le)))
                             (if (fx= p5 p4)
                               (res/Err "http1: invalid chunk extension value")
                               (parse-chunk-ext-loop raw p5 le)))))))
                     (t (res/Err "http1: invalid delimiter in chunk extension"))))))))))))
-
-  ;; Accumulates strict hex chunk-size digits from raw[i .. le), enforcing <= 16 hex digits and remaining byte budget.
-  (def- parse-chunk-size-loop ((raw str) (i i64) (le i64) (digits i64) (acc i64)
-                               (max-rem i64)) -> (res/Result (pair i64 i64) str)
-    (if (fx>= i le)
-      (if (fx= digits 0)
-        (res/Err "http1: missing hex chunk size")
-        (res/Ok (cons acc i)))
-      (let ((hv (hex-val (byte raw i))))
-        (if (fx< hv 0)
-          (if (fx= digits 0)
-            (res/Err "http1: invalid hex digit in chunk size")
-            (res/Ok (cons acc i)))
-          (let ((d2 (fx+ digits 1)))
-            (if (fx> d2 16)
-              (res/Err "http1: chunk size exceeds maximum hex digits")
-              (let ((lim (fxshr max-rem 4)))
-                (if (or (fx> acc lim)
-                        (and (fx= acc lim) (fx> hv (fxand max-rem 15))))
-                  (res/Err "http1: chunked body exceeds max-body-bytes")
-                  (parse-chunk-size-loop raw (fx+ i 1) le d2 (fx+ (fxshl acc 4) hv) max-rem)))))))))
-
-  ;; Returns t when trailer header name is forbidden by RFC 9110 section 6.5.1 (framing or routing fields).
-  (def- forbidden-trailer-name? ((name str)) -> bool
-    (or (ascii-ieq? name "transfer-encoding")
-        (ascii-ieq? name "content-length")
-        (ascii-ieq? name "host")))
 
   ;; Validates an incomplete chunk header line prefix raw[i .. n) against hex rules, remaining body, and extension budget.
   (def- check-chunk-line-prefix ((raw str) (i i64) (n i64) (rem-body i64)
@@ -999,7 +504,7 @@
              (end (if has-cr (fx- n 1) n)))
         (if (fx= end i)
           (res/Err "http1: missing hex chunk size")
-          (ok-let ((sz-pos (parse-chunk-size-loop raw i end 0 0 rem-body)))
+          (ok-let ((sz-pos (sc/parse-chunk-size-loop raw i end 0 0 rem-body)))
             (let* ((ext-start (cdr sz-pos))
                    (ext-len (fx- end ext-start)))
               (cond
@@ -1008,7 +513,7 @@
                 ((fx= ext-start end) (res/Ok t))
                 (has-cr (parse-chunk-ext-loop raw ext-start end))
                 (t
-                 (let ((p (skip-ows raw ext-start end)))
+                 (let ((p (ch/skip-ows raw ext-start end)))
                    (if (and (fx< p end) (not (fx= (byte raw p) 59)))
                      (res/Err "http1: invalid syntax in chunk header")
                      (res/Ok t)))))))))))
@@ -1068,10 +573,6 @@
             (field 'hdr-count 'httpchunkdecoder-hdr-count) (field 'ext-rem 'httpchunkdecoder-ext-rem)
             (field 'trailers 'httpchunkdecoder-trailers))))
 
-  ;; Joins the decoded data parts, which are gathered newest first.
-  (def- join-parts ((out-parts (list str))) -> str
-    (if (null out-parts) "" (bytes-concat (reverse out-parts))))
-
   ;; Applies a complete chunk-size/ext line line-src[lstart .. lend) to dec and continues feeding chunk from next-pos.
   (def- chunk-apply-size-line ((dec HttpChunkDecoder) (line-src str) (lstart i64) (lend i64)
                                (chunk str) (next-pos i64) (n i64)
@@ -1079,7 +580,7 @@
     (let* ((opts (httpchunkdecoder-opts dec))
            (ext-rem (httpchunkdecoder-ext-rem dec))
            (rem-body (fx- (httpopts-max-body-bytes opts) (httpchunkdecoder-body-bytes dec))))
-      (ok-let ((sz-pos (parse-chunk-size-loop line-src lstart lend 0 0 rem-body)))
+      (ok-let ((sz-pos (sc/parse-chunk-size-loop line-src lstart lend 0 0 rem-body)))
         (let* ((csz (car sz-pos))
                (ext-start (cdr sz-pos))
                (ext-len (fx- lend ext-start))
@@ -1108,13 +609,13 @@
           (cnt2 (fx+ (httpchunkdecoder-hdr-count dec) 1)))
       (cond
         ((fx= lstart lend)
-         (res/Ok (ChunkDone (join-parts out-parts) (reverse trs) next-pos (httpchunkdecoder-body-bytes dec)
+         (res/Ok (ChunkDone (sc/join-parts out-parts) (reverse trs) next-pos (httpchunkdecoder-body-bytes dec)
                             (httpchunkdecoder-chunks dec))))
         ((fx> line-cost ext-rem) (res/Err "http1: headers exceed max-header-bytes"))
         ((fx> cnt2 (httpopts-max-headers (httpchunkdecoder-opts dec))) (res/Err "http1: header count exceeds max-headers"))
         (t
-         (ok-let ((kv (parse-header-line line-src lstart lend)))
-           (if (forbidden-trailer-name? (car kv))
+         (ok-let ((kv (sc/parse-header-line line-src lstart lend)))
+           (if (sc/forbidden-trailer-name? (car kv))
              (res/Err "http1: forbidden framing or routing header in chunked trailer")
              (chunk-feed-loop (dec-with dec (phase 4) (pending "") (rem-data 0) (hdr-count cnt2)
                                         (ext-rem (fx- ext-rem line-cost)) (trailers (cons kv trs)))
@@ -1136,8 +637,8 @@
                                            (fx- (httpopts-max-body-bytes (httpchunkdecoder-opts dec))
                                                 (httpchunkdecoder-body-bytes dec))
                                            (httpchunkdecoder-ext-rem dec))
-                  (check-hdr-line-prefix src start end))))
-      (res/Ok (ChunkMore (dec-with dec (phase ph) (pending pending) (rem-data 0)) (join-parts out-parts) n))))
+                  (sc/check-hdr-line-prefix src start end))))
+      (res/Ok (ChunkMore (dec-with dec (phase ph) (pending pending) (rem-data 0)) (sc/join-parts out-parts) n))))
 
   ;; Reads the size line (phase 0) or a trailer line (phase 4) from chunk[pos .. n), joined to any pending partial
   ;; line. A size line may span 16 hex digits plus the extension budget and a trailer line the header budget left.
@@ -1174,7 +675,7 @@
     (let ((ph (httpchunkdecoder-phase dec)))
       (cond
         ((fx= ph 5) (res/Err "http1: chunked decoder already finished"))
-        ((fx>= pos n) (res/Ok (ChunkMore dec (join-parts out-parts) pos)))
+        ((fx>= pos n) (res/Ok (ChunkMore dec (sc/join-parts out-parts) pos)))
         ((fx= ph 1)
          (let* ((rem (httpchunkdecoder-rem-data dec))
                 (take (if (fx< (fx- n pos) rem) (fx- n pos) rem))
@@ -1228,53 +729,16 @@
         (FmtErr "http1: formatted output exceeds 64 MiB limit")
         (FmtOk (cons s parts) nb))))
 
-  ;; Returns exact lowercase hex digit count (1..15) for non-negative fixnum v.
-  (def- hex-len ((v i64)) -> i64
-    (if (fx< v 16) 1 (fx+ 1 (hex-len (fxshr v 4)))))
-
-  ;; Formats a non-negative integer v as lowercase ASCII hexadecimal digits.
-  (def- int-to-hex-loop ((v i64) (acc (list str))) -> str
-    (if (fx= v 0)
-      (bytes-concat acc)
-      (let* ((d (fxand v 15))
-             (ch (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))
-        (int-to-hex-loop (fxshr v 4) (cons ch acc)))))
-
-  ;; Returns lowercase hexadecimal string for non-negative integer v (0 -> "0").
-  (def- int-to-hex-lower ((v i64)) -> str
-    (if (fx= v 0) "0" (int-to-hex-loop v nil)))
-
-  ;; Validates trailers and returns exact total trailer wire bytes (including "0\r\n" and final "\r\n"), failing fast over max-out.
-  (def- size-and-validate-trailers ((trailers (list (pair str str))) (acc i64)
-                                    (max-out i64)) -> (res/Result i64 str)
-    (if (null trailers)
-      (if (fx> acc max-out)
-        (res/Err "http1: formatted output exceeds 64 MiB limit")
-        (res/Ok acc))
-      (let* ((kv (car trailers))
-             (name (car kv))
-             (val (cdr kv)))
-        (cond
-          ((not (http-token? name)) (res/Err "http1: invalid trailer header name"))
-          ((forbidden-trailer-name? name)
-           (res/Err "http1: forbidden framing or routing header in trailer"))
-          ((not (http-field-value? val)) (res/Err "http1: invalid control character in trailer value"))
-          (t
-           (let ((nb (fx+ acc (fx+ (fx+ (len name) (len val)) 4))))
-             (if (fx> nb max-out)
-               (res/Err "http1: formatted output exceeds 64 MiB limit")
-               (size-and-validate-trailers (cdr trailers) nb max-out))))))))
-
   ;; Computes exact chunked wire byte length (body chunks + "0\r\n" + trailers + "\r\n") in O(len trailers) without allocating chunks.
   (def- presize-chunked ((blen i64) (csz i64) (trailers (list (pair str str)))
                          (budget i64)) -> (res/Result i64 str)
-    (ok-let ((tr-bytes (size-and-validate-trailers trailers 5 budget)))
+    (ok-let ((tr-bytes (sc/size-and-validate-trailers trailers 5 budget)))
       (if (fx= blen 0)
         (res/Ok tr-bytes)
         (let* ((q (fx/ blen csz))
                (r (fx- blen (fx* q csz)))
-               (full-wire (fx* q (fx+ (fx+ (hex-len csz) csz) 4)))
-               (rem-wire (if (fx> r 0) (fx+ (fx+ (hex-len r) r) 4) 0))
+               (full-wire (fx* q (fx+ (fx+ (sc/hex-len csz) csz) 4)))
+               (rem-wire (if (fx> r 0) (fx+ (fx+ (sc/hex-len r) r) 4) 0))
                (total (fx+ (fx+ full-wire rem-wire) tr-bytes)))
           (if (fx> total budget)
             (res/Err "http1: formatted output exceeds 64 MiB limit")
@@ -1290,7 +754,7 @@
              (val (cdr kv)))
         (cond
           ((not (http-token? name)) (FmtErr "http1: invalid trailer header name"))
-          ((forbidden-trailer-name? name)
+          ((sc/forbidden-trailer-name? name)
            (FmtErr "http1: forbidden framing or routing header in trailer"))
           ((not (http-field-value? val)) (FmtErr "http1: invalid control character in trailer value"))
           (t
@@ -1312,7 +776,7 @@
         ((FmtOk p1 nb1) (fmt-trailers-loop trailers p1 nb1 max-out)))
       (let* ((rem (fx- n i))
              (take (if (fx< rem csz) rem csz))
-             (hdr (int-to-hex-lower take))
+             (hdr (sc/int-to-hex-lower take))
              (chunk-total (fx+ (fx+ (len hdr) take) 4))
              (nb (fx+ nbytes chunk-total)))
         (if (fx> nb max-out)
@@ -1342,10 +806,6 @@
   ;; Strict RFC 9112 request and response wire parsers
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns t when version string is strictly "HTTP/1.1" or "HTTP/1.0".
-  (def- valid-http-version? ((v str)) -> bool
-    (or (equal v "HTTP/1.1") (equal v "HTTP/1.0")))
-
   ;; Parsed RFC 9112 request-line components.
   (struct ReqLine (method str) (target str) (version str))
 
@@ -1356,35 +816,23 @@
   (def- parse-request-line ((raw str) (le i64)) -> (res/Result ReqLine str)
     (if (fx= le 0)
       (res/Err "http1: empty request line")
-      (let ((sp1 (find-byte-in raw 0 le 32)))
+      (let ((sp1 (ch/find-byte-in raw 0 le 32)))
         (cond
           ((fx<= sp1 0) (res/Err "http1: invalid request line"))
-          ((not (all-tchar-loop raw 0 sp1)) (res/Err "http1: invalid HTTP method token"))
+          ((not (ch/all-tchar-loop raw 0 sp1)) (res/Err "http1: invalid HTTP method token"))
           (t
            (let ((tstart (fx+ sp1 1))
-                 (sp2 (find-byte-in raw (fx+ sp1 1) le 32)))
+                 (sp2 (ch/find-byte-in raw (fx+ sp1 1) le 32)))
              (cond
                ((fx<= sp2 tstart) (res/Err "http1: missing or empty request target"))
-               ((not (all-vchar-loop raw tstart sp2))
+               ((not (ch/all-vchar-loop raw tstart sp2))
                 (res/Err "http1: invalid character in request target"))
                (t
                 (let* ((vstart (fx+ sp2 1))
                        (ver (sub raw vstart le)))
-                  (if (not (valid-http-version? ver))
+                  (if (not (sc/valid-http-version? ver))
                     (res/Err "http1: unsupported or malformed HTTP version")
                     (res/Ok (make-reqline (sub raw 0 sp1) (sub raw tstart sp2) ver))))))))))))
-
-  ;; Parses a strict 3-digit HTTP status code in 100..599 at raw[pos .. pos+3).
-  (def- parse-status-code ((raw str) (pos i64)) -> (res/Result i64 str)
-    (let ((d0 (byte raw pos))
-          (d1 (byte raw (fx+ pos 1)))
-          (d2 (byte raw (fx+ pos 2))))
-      (if (and (digit? d0) (digit? d1) (digit? d2))
-        (let ((code (fx+ (fx+ (fx* (fx- d0 48) 100) (fx* (fx- d1 48) 10)) (fx- d2 48))))
-          (if (and (fx>= code 100) (fx<= code 599))
-            (res/Ok code)
-            (res/Err "http1: HTTP status code out of 100..599 range")))
-        (res/Err "http1: non-digit HTTP status code"))))
 
   ;; Parses strict RFC 9112 status-line raw[0 .. le) into a StatLine.
   (def- parse-status-line ((raw str) (le i64)) -> (res/Result StatLine str)
@@ -1392,17 +840,17 @@
       (res/Err "http1: malformed status line")
       (let ((ver (sub raw 0 8)))
         (cond
-          ((not (valid-http-version? ver))
+          ((not (sc/valid-http-version? ver))
            (res/Err "http1: unsupported or malformed HTTP version"))
           ((not (fx= (byte raw 8) 32))
            (res/Err "http1: expected single space after HTTP version"))
           (t
-           (ok-let ((code (parse-status-code raw 9)))
+           (ok-let ((code (sc/parse-status-code raw 9)))
              (cond
                ((fx= le 12) (res/Ok (make-statline ver code "")))
                ((not (fx= (byte raw 12) 32))
                 (res/Err "http1: expected space after status code"))
-               ((not (all-field-bytes-loop raw 13 le))
+               ((not (ch/all-field-bytes-loop raw 13 le))
                 (res/Err "http1: invalid control character in reason phrase"))
                (t (res/Ok (make-statline ver code (sub raw 13 le)))))))))))
 
@@ -1447,7 +895,7 @@
           (res/Ok (Incomplete 1)))
         (match (scan-line raw 0 n (httpopts-max-line-bytes sopts) hdr-limit)
           ((LineIncomplete)
-           (ok-let ((_ (check-req-line-prefix raw n)))
+           (ok-let ((_ (sc/check-req-line-prefix raw n)))
              (res/Ok (Incomplete 1))))
           ((LineErr m) (res/Err m))
           ((LineOk le next)
@@ -1509,7 +957,7 @@
           (res/Ok (Incomplete 1)))
         (match (scan-line raw 0 n (httpopts-max-line-bytes sopts) hdr-limit)
           ((LineIncomplete)
-           (ok-let ((_ (check-req-line-prefix raw n)))
+           (ok-let ((_ (sc/check-req-line-prefix raw n)))
              (res/Ok (Incomplete 1))))
           ((LineErr m) (res/Err m))
           ((LineOk le next)
@@ -1524,12 +972,6 @@
   ;; Parses one RFC 9112 HTTP/1.x request from raw using default strict resource caps.
   (def http-parse-request ((raw str)) -> (res/Result (HttpOutcome HttpRequest) str)
     (http-parse-request-opts raw (default-http-opts)))
-
-  ;; Returns t when status code never carries a response message body (1xx, 204, or 304).
-  (def- no-body-status? ((status i64)) -> bool
-    (or (and (fx>= status 100) (fx<= status 199))
-        (fx= status 204)
-        (fx= status 304)))
 
   ;; Validates parsed response headers and constructs an HttpResponseHead with RFC 9112 body framing.
   (def- build-response-head ((opts HttpOpts) (ver str) (status i64) (reason str)
@@ -1552,7 +994,7 @@
          (res/Err "http1: Content-Length not allowed in 1xx or 204 response"))
         ((and has-te (or (not (fx= te-ch 1)) (not te-last)))
          (res/Err "http1: chunked must be the final Transfer-Encoding"))
-        ((or head-req (no-body-status? status))
+        ((or head-req (sc/no-body-status? status))
          (res/Ok (make-httpresponsehead ver status reason hdrs (BodyNone) body-start
                                         (compute-keep-alive ver c-close c-ka nil))))
         (has-te
@@ -1579,7 +1021,7 @@
           (res/Ok (Incomplete 1)))
         (match (scan-line raw 0 n (httpopts-max-line-bytes sopts) hdr-limit)
           ((LineIncomplete)
-           (ok-let ((_ (check-status-line-prefix raw n)))
+           (ok-let ((_ (sc/check-status-line-prefix raw n)))
              (res/Ok (Incomplete 1))))
           ((LineErr m) (res/Err m))
           ((LineOk le next)
@@ -1588,7 +1030,7 @@
                     (st (statline-status sl))
                     (is-10 (equal ver "HTTP/1.0"))
                     (is-1xx-204 (or (and (fx>= st 100) (fx<= st 199)) (fx= st 204)))
-                    (chk-cl (not (no-body-status? st))))
+                    (chk-cl (not (sc/no-body-status? st))))
                (match (parse-headers-loop raw next n sopts hdr-limit nil is-10 is-1xx-204 chk-cl nil 0 0 nil 0 nil (res/None) nil nil)
                  ((HdrBlockIncomplete) (res/Ok (Incomplete 1)))
                  ((HdrBlockErr m) (res/Err m))
@@ -1660,7 +1102,7 @@
           (t (res/Ok (Incomplete 1))))
         (match (scan-line raw 0 n (httpopts-max-line-bytes sopts) hdr-limit)
           ((LineIncomplete)
-           (ok-let ((_ (check-status-line-prefix raw n)))
+           (ok-let ((_ (sc/check-status-line-prefix raw n)))
              (if eof? (res/Err "http1: unexpected EOF in status line") (res/Ok (Incomplete 1)))))
           ((LineErr m) (res/Err m))
           ((LineOk le next)
@@ -1669,7 +1111,7 @@
                     (st (statline-status sl))
                     (is-10 (equal ver "HTTP/1.0"))
                     (is-1xx-204 (or (and (fx>= st 100) (fx<= st 199)) (fx= st 204)))
-                    (chk-cl (and (not head-req) (not (no-body-status? st)))))
+                    (chk-cl (and (not head-req) (not (sc/no-body-status? st)))))
                (match (parse-headers-loop raw next n sopts hdr-limit nil is-10 is-1xx-204 chk-cl nil 0 0 nil 0 nil (res/None) nil nil)
                  ((HdrBlockIncomplete)
                   (if eof? (res/Err "http1: unexpected EOF in response headers") (res/Ok (Incomplete 1))))
@@ -1738,23 +1180,23 @@
           ((not (http-token? name)) (res/Err "http1: invalid header name in serializer"))
           ((not (http-field-value? val)) (res/Err "http1: invalid control character in header value"))
           ((fx> nb max-out) (res/Err "http1: formatted output exceeds 64 MiB limit"))
-          ((ascii-ieq? name "host")
+          ((ch/ascii-ieq? name "host")
            (cond
              ((and is-req (fx>= host-cnt 1)) (res/Err "http1: duplicate Host header"))
-             ((and is-req (not (valid-host-value? val))) (res/Err "http1: invalid Host header value"))
+             ((and is-req (not (sc/valid-host-value? val))) (res/Err "http1: invalid Host header value"))
              (t (next-out-header (host-cnt (fx+ host-cnt 1))))))
-          ((ascii-ieq? name "content-length")
+          ((ch/ascii-ieq? name "content-length")
            (if has-te
              (res/Err "http1: conflicting Transfer-Encoding and Content-Length headers")
              (ok-let ((cl-val (parse-cl-field-loop val 0 (len val) cl)))
                (next-out-header (cl (res/Some cl-val))))))
-          ((ascii-ieq? name "transfer-encoding")
+          ((ch/ascii-ieq? name "transfer-encoding")
            (if (res/some-p cl)
              (res/Err "http1: conflicting Transfer-Encoding and Content-Length headers")
-             (ok-let ((pair-te (parse-te-field-loop val 0 (len val) te-ch te-last)))
+             (ok-let ((pair-te (sc/parse-te-field-loop val 0 (len val) te-ch te-last)))
                (next-out-header (has-te t) (te-ch (car pair-te)) (te-last (cdr pair-te))))))
-          ((ascii-ieq? name "connection")
-           (ok-let ((_ (scan-connection-loop val 0 (len val) nil nil))) (next-out-header)))
+          ((ch/ascii-ieq? name "connection")
+           (ok-let ((_ (sc/scan-connection-loop val 0 (len val) nil nil))) (next-out-header)))
           (t (next-out-header))))))
 
   ;; Finishes serializing headers and body (with optional chunked trailers) under the 64 MiB safety cap.
@@ -1813,9 +1255,9 @@
     (let ((max-out (max-hard-format-bytes)))
       (cond
         ((not (http-token? method)) (res/Err "http1: invalid HTTP method token"))
-        ((or (fx= (len target) 0) (not (all-vchar-loop target 0 (len target))))
+        ((or (fx= (len target) 0) (not (ch/all-vchar-loop target 0 (len target))))
          (res/Err "http1: invalid request target"))
-        ((not (valid-http-version? version))
+        ((not (sc/valid-http-version? version))
          (res/Err "http1: unsupported or malformed HTTP version"))
         (t
          (let ((start-len (fx+ (fx+ (fx+ (len method) (len target)) (len version)) 4)))
@@ -1853,7 +1295,7 @@
                               (trailers (list (pair str str)))) -> (res/Result str str)
     (let ((max-out (max-hard-format-bytes)))
       (cond
-        ((not (valid-http-version? version))
+        ((not (sc/valid-http-version? version))
          (res/Err "http1: unsupported or malformed HTTP version"))
         ((or (< status 100) (> status 599))
          (res/Err "http1: HTTP status code out of 100..599 range"))
@@ -1867,7 +1309,7 @@
              (let ((p0 (cons "\r\n" (cons reason (cons " " (cons code-str (cons " " (list version))))))))
                (ok-let ((meta (fmt-headers-loop headers nil p0 start-len max-out 0 nil 0 nil (res/None))))
                  (let ((is-1xx-204 (or (and (fx>= status 100) (fx<= status 199)) (fx= status 204)))
-                       (allow-body (not (no-body-status? status))))
+                       (allow-body (not (sc/no-body-status? status))))
                    (cond
                      ((and (outhdrmeta-has-te meta) (equal version "HTTP/1.0"))
                       (res/Err "http1: Transfer-Encoding not allowed in HTTP/1.0"))
@@ -1903,7 +1345,7 @@
     (if (null headers)
       (res/None)
       (let ((kv (car headers)))
-        (if (ascii-ieq? (car kv) name)
+        (if (ch/ascii-ieq? (car kv) name)
           (res/Some (cdr kv))
           (http-header-get (cdr headers) name)))))
 
@@ -1912,7 +1354,7 @@
     (if (null headers)
       (reverse acc)
       (let ((kv (car headers)))
-        (if (ascii-ieq? (car kv) name)
+        (if (ch/ascii-ieq? (car kv) name)
           (header-get-all-loop (cdr headers) name (cons (cdr kv) acc))
           (header-get-all-loop (cdr headers) name acc)))))
 
@@ -1920,47 +1362,18 @@
   (def http-header-get-all ((headers (list (pair str str))) (name str)) -> (list str)
     (header-get-all-loop headers name nil))
 
-  ;; Returns t when every byte in s[i .. end) is an RFC 6265 cookie-octet.
-  (def- all-cookie-octets-loop ((s str) (i i64) (end i64)) -> bool
-    (cond
-      ((fx>= i end) t)
-      ((cookie-octet? (byte s i)) (all-cookie-octets-loop s (fx+ i 1) end))
-      (t nil)))
-
-  ;; Parses one RFC 6265 cookie-pair s[a .. b) into (name . value), unwrapping quoted cookie values safely.
-  (def- parse-cookie-pair ((s str) (a i64) (b i64)) -> (res/Result (pair str str) str)
-    (let ((eq-pos (find-byte-in s a b 61)))
-      (cond
-        ((fx< eq-pos 0) (res/Err "http1: missing '=' in Cookie pair"))
-        ((fx= eq-pos a) (res/Err "http1: empty cookie name"))
-        ((not (all-tchar-loop s a eq-pos)) (res/Err "http1: invalid character in cookie name"))
-        (t
-         (let ((vs (fx+ eq-pos 1))
-               (ve b))
-           (cond
-             ((fx= vs ve) (res/Ok (cons (sub s a eq-pos) "")))
-             ((fx= (byte s vs) 34)
-              (if (and (fx>= (fx- ve vs) 2)
-                       (fx= (byte s (fx- ve 1)) 34)
-                       (all-cookie-octets-loop s (fx+ vs 1) (fx- ve 1)))
-                (res/Ok (cons (sub s a eq-pos) (sub s (fx+ vs 1) (fx- ve 1))))
-                (res/Err "http1: malformed quoted cookie value")))
-             ((all-cookie-octets-loop s vs ve)
-              (res/Ok (cons (sub s a eq-pos) (sub s vs ve))))
-             (t (res/Err "http1: invalid character in cookie value"))))))))
-
   ;; Loops over semicolon-separated RFC 6265 Cookie pairs, enforcing a 4,096-cookie safety cap.
   (def- parse-cookies-loop ((s str) (i i64) (end i64) (cnt i64)
                             (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
-    (let* ((semi (find-byte-in s i end 59))
+    (let* ((semi (ch/find-byte-in s i end 59))
            (seg-end (if (fx< semi 0) end semi))
-           (a (skip-ows s i seg-end))
-           (b (rskip-ows s a seg-end)))
+           (a (ch/skip-ows s i seg-end))
+           (b (ch/rskip-ows s a seg-end)))
       (cond
         ((fx>= a b) (res/Err "http1: empty cookie pair in Cookie header"))
         ((fx>= cnt 4096) (res/Err "http1: too many cookies in Cookie header"))
         (t
-         (ok-let ((kv (parse-cookie-pair s a b)))
+         (ok-let ((kv (sc/parse-cookie-pair s a b)))
            (if (fx< semi 0)
              (res/Ok (reverse (cons kv acc)))
              (parse-cookies-loop s (fx+ semi 1) end (fx+ cnt 1) (cons kv acc))))))))
@@ -1970,8 +1383,8 @@
     (let ((n (len header-val)))
       (if (fx> n 65536)
         (res/Err "http1: Cookie header exceeds size limit")
-        (let* ((a (skip-ows header-val 0 n))
-               (b (rskip-ows header-val a n)))
+        (let* ((a (ch/skip-ows header-val 0 n))
+               (b (ch/rskip-ows header-val a n)))
           (if (fx>= a b)
             (res/Ok nil)
             (parse-cookies-loop header-val a b 0 nil))))))
@@ -1980,25 +1393,25 @@
   (def- parse-media-params-loop ((s str) (i i64) (end i64) (cnt i64)
                                  (seen (map str bool))
                                  (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
-    (let ((p (skip-ows s i end)))
+    (let ((p (ch/skip-ows s i end)))
       (cond
         ((fx>= p end) (res/Ok (reverse acc)))
         ((not (fx= (byte s p) 59))
          (res/Err "http1: expected ';' before media-type parameter"))
         (t
-         (let ((p1 (skip-ows s (fx+ p 1) end)))
+         (let ((p1 (ch/skip-ows s (fx+ p 1) end)))
            (cond
              ((fx>= p1 end) (res/Ok (reverse acc)))
              ((fx= (byte s p1) 59) (parse-media-params-loop s p1 end cnt seen acc))
              ((fx>= cnt 256) (res/Err "http1: too many media-type parameters"))
              (t
-              (let ((p2 (scan-tchars s p1 end)))
+              (let ((p2 (ch/scan-tchars s p1 end)))
                 (cond
                   ((fx= p2 p1) (res/Err "http1: invalid media-type parameter name"))
                   ((or (fx>= p2 end) (not (fx= (byte s p2) 61)))
                    (res/Err "http1: expected '=' in media-type parameter"))
                   (t
-                   (let ((pname (sub-ascii-lower s p1 p2))
+                   (let ((pname (ch/sub-ascii-lower s p1 p2))
                          (vs (fx+ p2 1)))
                      (cond
                        ((has seen pname)
@@ -2006,12 +1419,12 @@
                        ((fx>= vs end)
                         (res/Err "http1: missing media-type parameter value"))
                        ((fx= (byte s vs) 34)
-                        (ok-let ((vp (parse-quoted-string s vs end)))
+                        (ok-let ((vp (sc/parse-quoted-string s vs end)))
                           (parse-media-params-loop s (cdr vp) end (fx+ cnt 1)
                                                    (put seen pname t)
                                                    (cons (cons pname (car vp)) acc))))
                        (t
-                        (let ((ve (scan-tchars s vs end)))
+                        (let ((ve (ch/scan-tchars s vs end)))
                           (if (fx= ve vs)
                             (res/Err "http1: invalid media-type parameter value")
                             (parse-media-params-loop s ve end (fx+ cnt 1)
@@ -2023,45 +1436,24 @@
     (let ((n (len header-val)))
       (if (fx> n 65536)
         (res/Err "http1: Content-Type header exceeds size limit")
-        (let* ((a (skip-ows header-val 0 n))
-               (b (rskip-ows header-val a n)))
+        (let* ((a (ch/skip-ows header-val 0 n))
+               (b (ch/rskip-ows header-val a n)))
           (if (fx>= a b)
             (res/Err "http1: empty media-type")
-            (let ((t-end (scan-tchars header-val a b)))
+            (let ((t-end (ch/scan-tchars header-val a b)))
               (cond
                 ((fx= t-end a) (res/Err "http1: invalid media-type primary type"))
                 ((or (fx>= t-end b) (not (fx= (byte header-val t-end) 47)))
                  (res/Err "http1: expected '/' in media-type"))
                 (t
                  (let* ((sub-start (fx+ t-end 1))
-                        (sub-end (scan-tchars header-val sub-start b)))
+                        (sub-end (ch/scan-tchars header-val sub-start b)))
                    (if (fx= sub-end sub-start)
                      (res/Err "http1: invalid media-type subtype")
                      (ok-let ((params (parse-media-params-loop header-val sub-end b 0 (make-map) nil)))
-                       (res/Ok (make-httpmediatype (sub-ascii-lower header-val a t-end)
-                                                   (sub-ascii-lower header-val sub-start sub-end)
+                       (res/Ok (make-httpmediatype (ch/sub-ascii-lower header-val a t-end)
+                                                   (ch/sub-ascii-lower header-val sub-start sub-end)
                                                    params)))))))))))))
-
-  ;; Saturation point of delta-seconds: RFC 9111 section 1.2.2 makes caches treat larger values as 2^31 (infinity).
-  (def- max-delta-seconds () -> i64
-    2147483648)
-
-  ;; Accumulates 1*DIGIT delta-seconds digits of s[i .. end), saturating at 2^31 so no digit string can overflow.
-  (def- delta-seconds-loop ((s str) (i i64) (end i64) (acc i64)) -> (res/Result i64 str)
-    (if (fx>= i end)
-      (res/Ok acc)
-      (let ((b (byte s i)))
-        (if (digit? b)
-          (let ((v (fx+ (fx* acc 10) (fx- b 48))))
-            (delta-seconds-loop s (fx+ i 1) end (if (fx> v (max-delta-seconds)) (max-delta-seconds) v)))
-          (res/Err "http1: invalid Cache-Control delta-seconds")))))
-
-  ;; Parses a non-negative RFC 9111 delta-seconds string (1*DIGIT). Values above 2^31, including digit strings too
-  ;; long for any integer type, yield 2147483648 as RFC 9111 section 1.2.2 requires instead of failing the header.
-  (def- parse-delta-seconds ((s str)) -> (res/Result i64 str)
-    (if (fx= (len s) 0)
-      (res/Err "http1: empty delta-seconds value in Cache-Control")
-      (delta-seconds-loop s 0 (len s) 0)))
 
   ;; Keeps the first occurrence of a repeated delta-seconds directive, as RFC 9111 section 4.2.1 asks of caches.
   (def- first-delta ((cur (res/Option i64)) (secs i64)) -> (res/Option i64)
@@ -2101,7 +1493,7 @@
                      (cur (res/Option i64))) -> (res/Result (res/Option i64) str)
     (match val-opt
       ((res/None) (res/Err (cat "http1: Cache-Control directive '" name "' requires delta-seconds")))
-      ((res/Some vs) (ok-let ((secs (parse-delta-seconds vs))) (res/Ok (first-delta cur secs))))))
+      ((res/Some vs) (ok-let ((secs (sc/parse-delta-seconds vs))) (res/Ok (first-delta cur secs))))))
 
   ;; Validates and applies one parsed Cache-Control directive (name, val-opt) onto cc.
   (def- apply-cache-directive ((cc HttpCacheControl) (name str)
@@ -2140,7 +1532,7 @@
   ;; Requires a ',' or the end after a directive ending before p, then applies the directive and parses the rest.
   (def- parse-cc-next ((s str) (p i64) (end i64) (cnt i64) (cc HttpCacheControl) (dname str)
                        (val-opt (res/Option str))) -> (res/Result HttpCacheControl str)
-    (let ((p2 (skip-ows s p end)))
+    (let ((p2 (ch/skip-ows s p end)))
       (if (and (fx< p2 end) (not (fx= (byte s p2) 44)))
         (res/Err "http1: expected ',' after Cache-Control directive")
         (ok-let ((cc2 (apply-cache-directive cc dname val-opt)))
@@ -2149,24 +1541,24 @@
   ;; Parses comma-separated RFC 9111 Cache-Control directives respecting quoted-strings.
   (def- parse-cc-loop ((s str) (i i64) (end i64) (cnt i64)
                        (cc HttpCacheControl)) -> (res/Result HttpCacheControl str)
-    (let* ((p (skip-ows s i end))
-           (p1 (scan-tchars s p end))
+    (let* ((p (ch/skip-ows s i end))
+           (p1 (ch/scan-tchars s p end))
            (vs (fx+ p1 1)))
       (cond
         ((fx>= p end) (res/Ok (cc-with cc (directives (reverse (httpcachecontrol-directives cc))))))
         ((fx= (byte s p) 44) (parse-cc-loop s (fx+ p 1) end cnt cc))
         ((fx>= cnt 256) (res/Err "http1: too many Cache-Control directives"))
         ((fx= p1 p) (res/Err "http1: invalid Cache-Control directive token"))
-        ((not (and (fx< p1 end) (fx= (byte s p1) 61))) (parse-cc-next s p1 end cnt cc (sub-ascii-lower s p p1) (res/None)))
+        ((not (and (fx< p1 end) (fx= (byte s p1) 61))) (parse-cc-next s p1 end cnt cc (ch/sub-ascii-lower s p p1) (res/None)))
         ((fx>= vs end) (res/Err "http1: missing Cache-Control directive value"))
         ((fx= (byte s vs) 34)
-         (ok-let ((vp (parse-quoted-string s vs end)))
-           (parse-cc-next s (cdr vp) end cnt cc (sub-ascii-lower s p p1) (res/Some (car vp)))))
+         (ok-let ((vp (sc/parse-quoted-string s vs end)))
+           (parse-cc-next s (cdr vp) end cnt cc (ch/sub-ascii-lower s p p1) (res/Some (car vp)))))
         (t
-         (let ((ve (scan-tchars s vs end)))
+         (let ((ve (ch/scan-tchars s vs end)))
            (if (fx= ve vs)
              (res/Err "http1: invalid Cache-Control directive value")
-             (parse-cc-next s ve end cnt cc (sub-ascii-lower s p p1) (res/Some (sub s vs ve)))))))))
+             (parse-cc-next s ve end cnt cc (ch/sub-ascii-lower s p p1) (res/Some (sub s vs ve)))))))))
 
   ;; Parses an RFC 9111 Cache-Control header value into typed flags, delta-seconds, and ordered directives. Typed
   ;; delta-seconds saturate at 2^31 (section 1.2.2) and keep the first of repeated directives (section 4.2.1).
@@ -2179,12 +1571,12 @@
   ;; Parses the byte-range bound s[a .. b) named what ("start", "end" or "suffix"); the diagnostics are literal
   ;; strings joined at expansion time.
   (defmacro range-bound (s a b what)
-    (list 'parse-uint-bounded-loop s a b 0 1152921504606846975 (cat "http1: byte-range " what " overflow")
+    (list 'sc/parse-uint-bounded-loop s a b 0 1152921504606846975 (cat "http1: byte-range " what " overflow")
           (cat "http1: invalid digit in byte-range " what)))
 
   ;; Parses a single RFC 9110 byte-range-spec s[a .. b): start-end, start-, or -suffix.
   (def- parse-byte-range-spec ((s str) (a i64) (b i64)) -> (res/Result HttpByteRange str)
-    (let ((dash (find-byte-in s a b 45)))
+    (let ((dash (ch/find-byte-in s a b 45)))
       (cond
         ((fx>= a b) (res/Err "http1: empty byte-range spec"))
         ((fx< dash 0) (res/Err "http1: missing '-' in byte-range spec"))
@@ -2201,10 +1593,10 @@
   ;; Loops over comma-separated RFC 9110 byte-range specs, capping total specs at 1,024 to prevent range-flood DoS.
   (def- parse-byte-ranges-loop ((s str) (i i64) (end i64) (cnt i64)
                                 (acc (list HttpByteRange))) -> (res/Result (list HttpByteRange) str)
-    (let* ((comma (find-byte-in s i end 44))
+    (let* ((comma (ch/find-byte-in s i end 44))
            (seg-end (if (fx< comma 0) end comma))
-           (a (skip-ows s i seg-end))
-           (b (rskip-ows s a seg-end)))
+           (a (ch/skip-ows s i seg-end))
+           (b (ch/rskip-ows s a seg-end)))
       (cond
         ((fx>= a b) (res/Err "http1: empty element in byte-range set"))
         ((fx>= cnt 1024) (res/Err "http1: too many byte ranges in Range header"))
@@ -2219,11 +1611,11 @@
     (let ((n (len header-val)))
       (if (fx> n 65536)
         (res/Err "http1: Range header exceeds size limit")
-        (let* ((a (skip-ows header-val 0 n))
-               (b (rskip-ows header-val a n)))
+        (let* ((a (ch/skip-ows header-val 0 n))
+               (b (ch/rskip-ows header-val a n)))
           (cond
             ((fx< (fx- b a) 7) (res/Err "http1: malformed Range header"))
-            ((not (and (span-ieq-lower? header-val a (fx+ a 5) "bytes")
+            ((not (and (ch/span-ieq-lower? header-val a (fx+ a 5) "bytes")
                        (fx= (byte header-val (fx+ a 5)) 61)))
              (res/Err "http1: Range header must start with 'bytes='"))
             (t (parse-byte-ranges-loop header-val (fx+ a 6) b 0 nil)))))))
