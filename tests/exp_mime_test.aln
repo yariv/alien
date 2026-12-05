@@ -378,7 +378,7 @@
         (res/err-p (m/content-disposition-format fake-cd))
         (not (m/multipart-part? fake-part2)) (res/none-p (m/multipart-part-name fake-part2))
         (equal (m/multipart-part-body fake-part2) "")
-        (m/multipart-part? fake-part) (res/none-p (m/multipart-part-header fake-part "x"))
+        (not (m/multipart-part? fake-part)) (res/none-p (m/multipart-part-header fake-part "x"))
         (res/err-p (m/multipart-encode (list fake-part) "XyZ"))
         (res/err-p (m/multipart-encode (list fake-part2) "XyZ"))
         (res/err-p (m/accept-negotiate "a/b" (cons "a/b" 'tail)))
@@ -395,10 +395,95 @@
                 "mime: invalid parameter name a?b"))
       0)))
 
+;; Builds a string from byte values.
+(def- bs ((xs (list i64))) -> str (bytes-concat (map-bytes xs nil)))
+
+;; Maps byte values to one-byte strings.
+(def- map-bytes ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-bytes (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; Parses multipart text with boundary X and re-encodes it.
+(def- reencode ((body str)) -> (res/Result str str)
+  (match (m/multipart-parse "multipart/form-data; boundary=X" body)
+    ((res/Ok ps) (m/multipart-encode ps "X"))
+    ((res/Err e) (res/Err e))))
+
+;; True when a forged parse-lisp struct with a ((1 . 2)) list fails its predicate and its list accessor.
+(def- forged-list? ((src str)) -> bool
+  (let ((x (car (parse-lisp src))))
+    (and (not (m/media-type? x)) (null (m/media-type-params x)) (not (m/accept-range? x)) (null (m/accept-range-params x))
+         (not (m/content-disposition? x)) (null (m/content-disposition-params x)) (not (m/multipart-part? x))
+         (null (m/multipart-part-headers x)))))
+
+;; Regressions for Neon review 531a00d1 (H1-H3, M1-M5 and LOWs).
+(def- review () -> i64
+  (let* ((big-cd (m/multipart-part-new (rep "n" 10000) nil (cat "text/plain; a=" (rep "v" 10000)) "body"))
+         (small (m/multipart-part-new "a" nil nil "body"))
+         (dev-long (cat (rep "a" 254) (bytes-byte 195) (bytes-byte 0) "b")))
+    (first-bad
+      (list
+        (forged-list? "#(__struct_exp.mime/mediatype \"text\" \"plain\" ((1 . 2)))")
+        (forged-list? "#(__struct_exp.mime/acceptrange \"text\" \"plain\" ((1 . 2)) 500)")
+        (forged-list? "#(__struct_exp.mime/disposition \"attachment\" ((1 . 2)))")
+        (forged-list? "#(__struct_exp.mime/part ((1 . 2)) nil nil nil \"body\")")
+        (forged-list? "#(__struct_exp.mime/mediatype \"text\" \"plain\" ((\"a\" . \"b\") . tail))")
+        (m/media-type? (car (parse-lisp "#(__struct_exp.mime/mediatype \"text\" \"plain\" ((\"a\" . \"b\")))")))
+        (equal (m/mime-safe-filename "C:evil.txt") "C_evil.txt")
+        (equal (m/mime-safe-filename "C:..") "C_")
+        (equal (m/mime-safe-filename "file.txt:evil.exe") "file.txt_evil.exe")
+        (equal (m/mime-safe-filename "a<b>c\"d|e?f*g") "a_b_c_d_e_f_g")
+        (equal (m/mime-safe-filename "CON") "_CON")
+        (equal (m/mime-safe-filename "nul.txt") "_nul.txt")
+        (equal (m/mime-safe-filename "COM1.tar.gz") "_COM1.tar.gz")
+        (equal (m/mime-safe-filename "lpt9") "_lpt9")
+        (equal (m/mime-safe-filename "Con .txt") "_Con .txt")
+        (equal (m/mime-safe-filename "COM10") "COM10")
+        (equal (m/mime-safe-filename "console.log") "console.log")
+        (equal (m/mime-safe-filename (bs (list 192 174 192 174 192 175 101 116 99))) "______etc")
+        (equal (m/mime-safe-filename (rep (bytes-byte 128) 255)) (rep "_" 255))
+        (equal (m/mime-safe-filename dev-long) (cat (rep "a" 254) "_"))
+        (equal (m/mime-safe-filename (cat ".." (bs (list 226 136 149)) "etc")) "etc")
+        (equal (m/mime-safe-filename (cat ".." (bs (list 239 188 143)) "etc")) "etc")
+        (equal (m/mime-safe-filename (cat ".." (bs (list 239 188 188)) "etc")) "etc")
+        (equal (m/mime-safe-filename (cat "a" (bs (list 226 129 132)) "b")) "b")
+        (equal (m/mime-safe-filename (cat "inv" (bs (list 226 128 174)) "fdp.exe")) "invfdp.exe")
+        (equal (m/mime-safe-filename (cat "a" (bs (list 194 133)) "b" (bs (list 226 128 139 239 187 191)))) "ab")
+        (equal (m/mime-safe-filename (cat "caf" (bs (list 195 169)) ".txt")) (cat "caf" (bs (list 195 169)) ".txt"))
+        (equal (m/mime-safe-filename (cat (rep "a" 254) (bs (list 195 169)))) (rep "a" 254))
+        (match big-cd ((res/Ok p) (match (m/multipart-encode (list p) "B1") ((res/Err e) (equal e "mime: part headers exceed the header byte budget")) (_ nil))) (_ nil))
+        (match small ((res/Ok p) (res/err-p (m/multipart-encode-opts (list p) "B1" (m/mime-opts 67108864 1000 64 10)))) (_ nil))
+        (match small ((res/Ok p) (res/ok-p (m/multipart-encode-opts (list p) "B1" (m/mime-opts 67108864 1000 64 44)))) (_ nil))
+        (match small ((res/Ok p) (res/err-p (m/multipart-encode-opts (list p) "B1" (m/mime-opts 67108864 1000 64 43)))) (_ nil))
+        (match (reencode "--X\r\n--x: 1\r\n\r\nhello\r\n--X--\r\n")
+          ((res/Ok wire) (and (equal wire "--X\r\n--X: 1\r\n\r\nhello\r\n--X--\r\n") (equal (mp-text "multipart/form-data; boundary=X" wire) "-@-=hello")))
+          (_ nil))
+        (equal (mp-text "multipart/form-data; boundary=X" "--X\r\n--X--: 1\r\n\r\nv\r\n--X--") "ERR")
+        (okv (mt-fmt "text/plain; *a=1") "text/plain; *a=1")
+        (res/err-p (m/media-type-parse (cat (rep "a" 257) "/plain")))
+        (res/err-p (m/media-type-parse (cat "text/" (rep "b" 257))))
+        (res/err-p (m/media-type-parse (cat "text/plain; " (rep "p" 257) "=1")))
+        (res/ok-p (m/media-type-parse (cat "text/plain" (params-n 1024 nil))))
+        (res/err-p (m/media-type-parse (cat "text/plain" (params-n 1025 nil))))
+        (err-is (m/media-type-new "text" "plain" (list (cons (rep "p" 300) "1"))) (cat "mime: invalid parameter name " (rep "p" 64) "..."))
+        (equal (cd-text "attachment; filename*=UTF-8''a%0D%0AX-Evil%3A%201%00") "ERR")
+        (equal (cd-text "attachment; filename*0*=UTF-8''a%0A; filename*1=b") "ERR")
+        (equal (cd-text "attachment; filename*=UTF-8''a%09b") "attachment|-|a\tb")
+        (res/err-p (m/rfc2047-decode "=?UTF-8?Q?hi=0D=0AX:_1=00?="))
+        (res/err-p (m/rfc2047-decode "=?UTF-8?B?aGkNCng6IDE=?="))
+        (err-is (match (m/content-disposition-new "inline" (list (cons (cat "a" (bytes-byte 9) "b" (bytes-byte 155)) "v")))
+                  ((res/Ok _) (res/Ok "")) ((res/Err e) (res/Err e)))
+                "mime: invalid parameter name a?b?")
+        (match (m/multipart-part-new "a" nil "  text/plain \t" "x") ((res/Ok p) (optv (m/multipart-part-content-type p) "text/plain")) (_ nil)))
+      0)))
+
+;; Builds n distinct ";pK=v" parameters.
+(def- params-n ((n i64) (acc (list str))) -> str
+  (if (fx= n 0) (string-join acc "") (params-n (fx- n 1) (cons (cat ";p" (str n) "=v") acc))))
+
 ;; Returns the success marker only after every section passes.
 (def main () -> str
   (let ((r (list (cons "media-types" (media-types)) (cons "accept" (accept)) (cons "dispositions" (dispositions))
-                 (cons "multipart" (multipart)) (cons "qp" (qp)) (cons "encoded-words" (encoded-words)) (cons "forged" (forged)))))
+                 (cons "multipart" (multipart)) (cons "qp" (qp)) (cons "encoded-words" (encoded-words)) (cons "forged" (forged)) (cons "review" (review)))))
     (report r)))
 
 ;; Names the first failing section and check index.

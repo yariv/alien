@@ -71,7 +71,8 @@
          (long-header (cat "--b\r\nX-Big: " (rep "h" 1048576) "\r\n\r\nv\r\n--b--"))
          (many-headers (cat "--b\r\n" (headers 70 nil) "\r\nv\r\n--b--"))
          (qp-bad (cat "=ZZ" (rep "a" 67108861)))
-         (full (rep "x" 67108864)))
+         (full (rep "x" 67108864))
+         (ff (rep (bytes-byte 255) 67108864)))
     (and (report "100k empty parts rejected" (best-reject (lambda () (count-parts (m/multipart-parse ct flood))) "parts" 5 1000000000) 1000000)
          ;; Here the first 1,000 parts are valid named fields that must be fully parsed before the limit applies.
          (report "100k named parts: 1,000 parsed, then rejected" (best-reject (lambda () (count-parts (m/multipart-parse ct named))) "parts" 5 1000000000) 5000000)
@@ -83,6 +84,8 @@
          (report "64 MiB body over a 64 MiB - 1 budget rejected"
            (best-reject (lambda () (count-parts (m/multipart-parse-opts ct full (m/mime-opts 67108863 1000 64 16384)))) "exceeds" 5 1000000000) 1000000)
          (report "64 MiB =ZZ Quoted-Printable rejected" (best-reject (lambda () (str-len (m/qp-decode qp-bad))) "escape" 5 1000000000) 1000000)
+         (report "64 MiB of 0xFF to Quoted-Printable rejected" (best-reject (lambda () (str-len (m/qp-encode ff))) "encoded output exceeds" 5 1000000000) 1000000)
+         (report "64 MiB of 'a' to Quoted-Printable rejected" (best-reject (lambda () (str-len (m/qp-encode full))) "encoded output exceeds" 5 1000000000) 1000000)
          (report "64 MiB Accept header rejected" (best-reject (lambda () (count-parts (m/accept-parse full))) "16384" 5 1000000000) 1000000)
          (report "64 MiB media type rejected" (best-reject (lambda () (count-parts (match (m/media-type-parse full) ((res/Ok v) (res/Ok (m/media-type-params v))) ((res/Err e) (res/Err e))))) "16384" 5 1000000000) 1000000)
          (report "64 MiB encoded-word header rejected" (best-reject (lambda () (str-len (m/rfc2047-decode full))) "16384" 5 1000000000) 1000000))))
@@ -99,6 +102,7 @@
     (and (match r ((res/Err e) (fx>= (string-find e "encoded output exceeds" 0) 0)) (_ nil))
          (report "22 MiB QP output-size precheck" ns 2000000000)
          (report "32 MiB whitespace run decoded in linear time" (ws-run-ns (cat (rep " " 33554432) "x")) 2000000000)
+         (report "64 offers x 1,000 parameters negotiated" (wide-negotiation-ns) 500000000)
          (match (m/qp-encode (sub fit 0 1000000)) ((res/Ok e) (fx> (len e) 1000000)) (_ nil))
          (match (m/multipart-part-new "f" "big.bin" nil (sub fit 0 67108800))
            ((res/Ok p) (and (res/err-p (m/multipart-encode (list p) "b"))
@@ -110,10 +114,25 @@
   (let* ((start (sys-time-ns)) (r (m/qp-decode text)) (ns (fx- (sys-time-ns) start)))
     (match r ((res/Ok d) (if (equal d text) ns -1)) (_ -1))))
 
+;; Builds n distinct ";pK=v" parameters.
+(def- params-n ((n i64) (acc (list str))) -> str
+  (if (fx= n 0) (string-join acc "") (params-n (fx- n 1) (cons (cat ";p" (str n) "=v") acc))))
+
+;; Times 64 offers of 1,000 parameters against a range listing all 1,000; -1 unless the first offer wins.
+(def- wide-negotiation-ns () -> i64 !io
+  (let* ((ps (params-n 1000 nil)) (offer (cat "text/plain" ps)) (offers (rep-list offer 64 nil))
+         (header (cat "text/plain" ps ";q=0.5, */*;q=0.1"))
+         (start (sys-time-ns)) (r (m/accept-negotiate header offers)) (ns (fx- (sys-time-ns) start)))
+    (match r ((res/Ok (res/Some v)) (if (equal v offer) ns -1)) (_ -1))))
+
+;; Repeats a value n times in a list.
+(def- rep-list ((x str) (n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (rep-list x (fx- n 1) (cons x acc))))
+
 ;; Warms the native path, then requires the throughput, bomb and ceiling gates.
 (def main () -> str !io
   (let* ((body (form)) (warm (run-ops 4000 0 body 0))
-         (ns (if (fx> warm 0) (best-ops body 5 1152921504606846975) -1))
+         (ns (if (fx> warm 0) (best-ops body 7 1152921504606846975) -1))
          (fast (report "50,000 mixed media-type/Accept/multipart/QP ops" ns 100000000))
          (safe (bombs?))
          (caps (ceilings?)))
