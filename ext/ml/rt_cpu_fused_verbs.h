@@ -36,6 +36,8 @@
  *   CPU_ADAMW_M          m g norm|0 max_norm beta1
  *   CPU_ADAMW_V          v g norm|0 max_norm beta2
  *   CPU_ADAMW_PARAM      p m_new v_new lr bc1 bc2 eps decay
+ *   CPU_WPACK            fmt w s|0 n k   (resident inference weight repack; see rt_gemm.h and
+ *                        rt_cpu_fused_ops.h; fmt is f32, bf16, q8_vnni or q4_g32; returns a u8 pack)
  *
  * Handles: every required tensor operand must be a live ref (`0`/`none` are accepted only
  * in the optional slots listed above; w is required for all three RMSNorm verbs). Inputs
@@ -2761,6 +2763,49 @@ static bool rt_cfo_adam_param(RtCfoCtx *c) {
     return true;
 }
 
+/* CPU_WPACK fmt w s|0 n k: builds a resident inference repack of weight w ([n, k] f32 for fmt
+ * f32 / bf16; q8_0-packed u8 + f32 scales s for q8_vnni; q4_g32-packed u8 + scales for q4_g32),
+ * registers it against w (rt_gemm.h), and returns it as a fresh u8 handle owned by the caller:
+ * freeing that handle unregisters the pack. Fails with ERR_UNSUPPORTED when this build or CPU
+ * lacks the format's kernels, so callers never silently get a different precision. */
+static bool rt_cfo_wpack(RtCfoCtx *c) {
+    if (!rt_cfo_argc(c, 6)) return false;
+    const char *f = c->toks[1];
+    int fmt = strcmp(f, "f32") == 0 ? RT_WPACK_F32 : strcmp(f, "bf16") == 0 ? RT_WPACK_BF16
+            : strcmp(f, "q8_vnni") == 0 ? RT_WPACK_Q8 : strcmp(f, "q4_g32") == 0 ? RT_WPACK_Q4 : 0;
+    if (fmt == 0) return rt_cfo_fail(c, "ERR_PARSE", "format must be f32, bf16, q8_vnni or q4_g32");
+    RtSlot *w = NULL, *s = NULL;
+    int64_t n = 0, k = 0, nk = 0, bytes = 0;
+    if (!rt_cfo_ref(c, 2, &w) || !rt_cfo_opt_ref(c, 3, &s) || !rt_cfo_i64(c, 4, 1, &n) ||
+        !rt_cfo_i64(c, 5, 1, &k) || !rt_cfo_mul(c, n, k, &nk)) return false;
+    bool quant = fmt == RT_WPACK_Q8 || fmt == RT_WPACK_Q4;
+    if (quant != (s != NULL)) return rt_cfo_fail(c, "ERR_INVALID_ARG", "scales are required exactly for quantized formats");
+    if (!quant && (w->dtype != DT_F32 || w->numel != nk))
+        return rt_cfo_fail(c, "ERR_INVALID_ARG", "f32/bf16 packs need an [n, k] f32 weight");
+    if (fmt == RT_WPACK_Q8 && (w->dtype != DT_U8 || w->numel != nk || s->dtype != DT_F32 || s->numel != n))
+        return rt_cfo_fail(c, "ERR_INVALID_ARG", "q8_vnni packs need q8_0 weights [n, k] and scales [n]");
+    if (fmt == RT_WPACK_Q4 && ((k % 32) != 0 || w->dtype != DT_U8 || w->numel != nk / 2 ||
+                               s->dtype != DT_F32 || s->numel != nk / 32))
+        return rt_cfo_fail(c, "ERR_INVALID_ARG", "q4_g32 packs need q4_g32 weights [n, k/2] and scales [n, k/32]");
+    if (quant && k > 65536) return rt_cfo_fail(c, "ERR_INVALID_ARG", "quantized packs need k <= 65536");
+    bool sized = fmt == RT_WPACK_F32 ? rt_wpack_f32_bytes(n, k, &bytes)
+               : fmt == RT_WPACK_BF16 ? rt_wpack_bf16_bytes(n, k, &bytes)
+               : fmt == RT_WPACK_Q8 ? rt_wpack_q8_bytes(n, k, &bytes) : rt_wpack_q4_bytes(n, k, &bytes);
+    if (!sized) return rt_cfo_fail(c, "ERR_INVALID_ARG", "pack size overflow");
+    RtSlot *o = NULL;
+    if (!rt_cfo_alloc(c, DT_U8, bytes, false, &o)) return false;
+    uint8_t *dst = (uint8_t *)o->host_ptr;
+    bool built = fmt == RT_WPACK_F32 ? rt_wpack_build_f32(c->st, (const float *)w->host_ptr, dst, n, k)
+               : fmt == RT_WPACK_BF16 ? rt_wpack_build_bf16(c->st, (const float *)w->host_ptr, dst, n, k)
+               : rt_wpack_build_q(c->st, (const uint8_t *)w->host_ptr, (const float *)s->host_ptr, dst, n, k,
+                                  fmt == RT_WPACK_Q4);
+    if (!built) return rt_cfo_fail(c, "ERR_UNSUPPORTED", "this build or CPU lacks the packed kernels for this format");
+    if (!rt_wpack_register(c->st, rt_wpack_slot_handle(c->st, w), w->host_ptr, s ? s->host_ptr : NULL,
+                           *c->out_h, fmt, n, k))
+        return rt_cfo_fail(c, "ERR_OOM", "weight pack registry is full");
+    return true;
+}
+
 /* Verb table shared by the dispatcher and is_compute_verb. */
 static const char *const rt_cfo_verbs[] = {
     "CPU_RMSNORM_FWD", "CPU_RMSNORM_BWD_DX", "CPU_RMSNORM_BWD_DW",
@@ -2771,7 +2816,8 @@ static const char *const rt_cfo_verbs[] = {
     "CPU_SDPA_FWD", "CPU_SDPA_BWD_Q", "CPU_SDPA_BWD_KV",
     "CPU_CE_FWD", "CPU_CE_BWD",
     "CPU_LINEAR_BIAS", "CPU_SUM_SQ_F64",
-    "CPU_ADAMW_M", "CPU_ADAMW_V", "CPU_ADAMW_PARAM"
+    "CPU_ADAMW_M", "CPU_ADAMW_V", "CPU_ADAMW_PARAM",
+    "CPU_WPACK"
 };
 
 /* Returns the verb index, or -1 for non-fused verbs. */
@@ -2823,6 +2869,7 @@ static int rt_cpu_fused_exec(RtState *st, char **toks, int ntoks, bool in_batch,
         case 19: ok = rt_cfo_sum_sq(&c); break;
         case 20: ok = rt_cfo_adam_mv(&c, false); break;
         case 21: ok = rt_cfo_adam_mv(&c, true); break;
+        case 23: ok = rt_cfo_wpack(&c); break;
         default: ok = rt_cfo_adam_param(&c); break;
     }
     if (!ok) {
