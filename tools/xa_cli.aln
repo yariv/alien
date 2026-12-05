@@ -1914,6 +1914,7 @@
     "xa_comp_o2.aln"
     "xa_comp_caps.aln"
     "xa_comp_mod.aln"
+    "xa_comp_modscope.aln"
     "xa_acr_driver.aln"
     "xa_acr_x64_switch.aln"
     "xa_acr_a64_switch.aln"

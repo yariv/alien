@@ -1,0 +1,254 @@
+;;; tools/eval/xa_eval_scope.aln -- alien-eval module-scope trait-capture checks and the printed privacy record.
+;;; Split out of tools/xa_eval_ext.aln (Wave R0 size ratchet): the call-head scanner, the merged module-scope bind
+;;; map behind the evaluator's trait-capture diagnostics, and the reader for the `(__xa_mod_priv_meta ...)` record
+;;; that cached whole-program text and cross-unit `.xme` expansions carry. Concatenated ahead of the evaluator by
+;;; the Makefile `EVAL_MODULES` rule, so it shares the evaluator's single compilation unit and type aliases.
+
+;; Tail of `x` after `n` elements, or nil when the structure runs out (improper lists included).
+(def xae-list-tail (x (n i64)) -> any
+  (cond
+    ((not (pairp x)) nil)
+    ((fx<= n 0) x)
+    (t (xae-list-tail (cdr x) (fx- n 1)))))
+
+;; Element `n` of `x`, or nil when `x` is shorter or improper.
+(def xae-list-nth (x (n i64)) -> any
+  (let ((tl (xae-list-tail x n)))
+    (if (pairp tl) (car tl) nil)))
+
+;; Adds the lowercase names a `let`-style binding list binds to `bnd`.
+(def xae-bind-names (bs (bnd xae-str-set)) -> xae-str-set
+  (if (not (pairp bs))
+    bnd
+    (xae-bind-names (cdr bs)
+      (let ((b (car bs)))
+        (if (and (pairp b) (symbolp (car b)) (not (null (car b))))
+          (put bnd (string-downcase (str (car b))) t)
+          bnd)))))
+
+;; Initializer expressions of a `let`-style binding list, which still see the outer bindings.
+(def xae-bind-inits (bs (acc (list any))) -> (list any)
+  (if (not (pairp bs))
+    acc
+    (xae-bind-inits (cdr bs) (xae-prepend-elems (xae-list-tail (car bs) 1) acc))))
+
+;; Prepends every element of a possibly improper list onto `acc`.
+(def xae-prepend-elems (xs (acc (list any))) -> (list any)
+  (if (not (pairp xs)) acc (xae-prepend-elems (cdr xs) (cons (car xs) acc))))
+
+;; Pushes each element of `xs` onto the call-head work stack under binder set `bnd`.
+(def xae-uses-push (xs (bnd xae-str-set) (stk (list any))) -> (list any)
+  (if (not (pairp xs))
+    stk
+    (xae-uses-push (cdr xs) bnd (cons (cons (car xs) bnd) stk))))
+
+;; Pushes `match` / `case` clause bodies under their pattern binders (`patp`), or every element of a `cond` clause.
+(def xae-uses-clauses (cs (bnd xae-str-set) (patp bool) (stk (list any))) -> (list any)
+  (if (not (pairp cs))
+    stk
+    (xae-uses-clauses (cdr cs) bnd patp
+      (let ((c (car cs)))
+        (cond
+          ((not (pairp c)) stk)
+          (patp (xae-uses-push (xae-list-tail c 1) (xae-sym-set-loop (list (car c)) bnd) stk))
+          (t (xae-uses-push c bnd stk)))))))
+
+;; Lowercase names called in head position, as the compiler's `xa-mod-uses-loop` collects them: lexically bound names
+;; (parameters, `let` / `bind` / `lambda` / `match` binders) and quoted data never count, since only a call of a free
+;; name can be captured by a module-scope binding of that name.
+(def xae-uses-loop ((stk (list any)) (acc xae-str-set)) -> xae-str-set
+  (if (null stk)
+    acc
+    (let* ((it (car stk))
+           (x (car it))
+           (bnd (cdr it))
+           (rem (cdr stk))
+           (hn (if (pairp x) (xae-top-head x) "")))
+      (cond
+        ((not (pairp x)) (xae-uses-loop rem acc))
+        ((or (equal hn "quote") (equal hn "quasiquote")) (xae-uses-loop rem acc))
+        ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
+         (xae-uses-loop
+           (xae-uses-push (xae-bind-inits (xae-list-nth x 1) nil) bnd
+             (xae-uses-push (xae-list-tail x 2) (xae-bind-names (xae-list-nth x 1) bnd) rem))
+           acc))
+        ((or (equal hn "lambda") (equal hn "bind") (equal hn "mv-let"))
+         (xae-uses-loop (xae-uses-push (xae-list-tail x 2) (xae-sym-set-loop (list (xae-list-nth x 1)) bnd) rem) acc))
+        ((or (equal hn "match") (equal hn "recv-match") (equal hn "case"))
+         (xae-uses-loop
+           (xae-uses-clauses (xae-list-tail x 2) bnd t (xae-uses-push (list (xae-list-nth x 1)) bnd rem))
+           acc))
+        ((equal hn "cond") (xae-uses-loop (xae-uses-clauses (xae-list-tail x 1) bnd nil rem) acc))
+        (t
+         (let* ((h (car x))
+                (nm (if (and (symbolp h) (not (null h))) (string-downcase (str h)) nil))
+                (acc2 (if (or (null nm) (has bnd nm)) acc (put acc nm t))))
+           (xae-uses-loop (xae-uses-push (if (pairp h) x (xae-list-tail x 1)) bnd rem) acc2)))))))
+
+;; Adds the lowercase parameter names of a definition header's parameter list to `bnd`.
+(def xae-param-names (ps (bnd xae-str-set)) -> xae-str-set
+  (if (not (pairp ps))
+    bnd
+    (xae-param-names (cdr ps)
+      (let ((p (car ps)))
+        (cond
+          ((and (symbolp p) (not (null p))) (put bnd (string-downcase (str p)) t))
+          ((and (pairp p) (symbolp (car p)) (not (null (car p)))) (put bnd (string-downcase (str (car p))) t))
+          (t bnd))))))
+
+;; Call heads of one module-body form (the compiler's `xa-mod-form-uses`): a definition's body under its parameter
+;; names, an impl block's methods, a `defmacro` body raw, or a top-level expression.
+(def xae-form-uses (f (acc xae-str-set)) -> xae-str-set
+  (let ((hn (xae-top-head f)))
+    (cond
+      ((or (equal hn "import") (equal hn "export") (equal hn "trait") (equal hn "struct") (equal hn "defstruct")
+           (equal hn "data") (equal hn "type"))
+       acc)
+      ((and (equal hn "defmacro") (pairp (cdr f))) (xae-sym-set-loop (list (xae-list-tail f 2)) acc))
+      ((and (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local")) (pairp (cdr f)))
+       (xae-uses-loop (xae-uses-push (xae-list-tail f 2) (xae-param-names (xae-list-nth f 2) (map)) nil) acc))
+      ((and (equal hn "impl") (pairp (cdr f))) (xae-mod-impl-uses (xae-list-tail f 2) acc))
+      (t (xae-uses-loop (list (cons f (map))) acc)))))
+
+;; Call heads of an impl block's method definitions.
+(def xae-mod-impl-uses (ms (acc xae-str-set)) -> xae-str-set
+  (if (not (pairp ms))
+    acc
+    (xae-mod-impl-uses (cdr ms) (if (pairp (car ms)) (xae-form-uses (car ms) acc) acc))))
+
+;; Call heads of a whole module body.
+(def xae-mod-body-uses (body (acc xae-str-set)) -> xae-str-set
+  (if (not (pairp body))
+    acc
+    (xae-mod-body-uses (cdr body) (xae-form-uses (car body) acc))))
+
+;; Lowercase method names of the `(trait ...)` forms in a module body, as a set.
+(def xae-mod-own-trait-methods (body (acc xae-str-set)) -> xae-str-set
+  (if (not (pairp body))
+    acc
+    (xae-mod-own-trait-methods (cdr body)
+      (if (equal (xae-top-head (car body)) "trait") (xae-mod-spec-head-set (xae-list-tail (car body) 2) acc) acc))))
+
+;; Adds the lowercase head symbols of the specs in `ms` (a trait's method signatures) to `acc`.
+(def xae-mod-spec-head-set (ms (acc xae-str-set)) -> xae-str-set
+  (if (not (pairp ms))
+    acc
+    (xae-mod-spec-head-set (cdr ms)
+      (if (and (pairp (car ms)) (symbolp (car (car ms))) (not (null (car (car ms)))))
+        (put acc (string-downcase (str (car (car ms)))) t)
+        acc))))
+
+;; Adds each name of `ks` the body calls to `acc` as `name -> "<what> in module <mname>"`, skipping its own trait
+;; methods (`own`); `pfx` is nil for the body's own definitions and macros or the module an import binds `ks` from.
+(def xae-mod-scope-binds ((ks xae-str-list) (own xae-str-set) (uses xae-str-set) pfx (mname str) (acc xae-str-map))
+  -> xae-str-map
+  (if (null ks)
+    acc
+    (xae-mod-scope-binds (cdr ks) own uses pfx mname
+      (if (or (has own (car ks)) (not (has uses (car ks))))
+        acc
+        (put acc (car ks)
+          (cat (if (null pfx) (cat "the definition of " (car ks)) (cat "imported " pfx "/" (car ks)))
+               " in module " mname))))))
+
+;; Adds the names each unqualified `(import ...)` clause of a module body binds and calls (`:only` names, or every
+;; export when there is neither `:as` nor `:only`) to `acc` through `xae-mod-scope-binds`.
+(def xae-mod-import-binds (body (modmap (map str vec)) (uses xae-str-set) (mname str) (acc xae-str-map)) -> xae-str-map
+  (if (not (pairp body))
+    acc
+    (let* ((f (car body))
+           (tname (if (and (equal (xae-top-head f) "import") (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
+                    (string-downcase (str (cadr f)))
+                    nil))
+           (mrec (if (null tname) nil (get modmap tname)))
+           (opts (if (null mrec) nil (xae-mod-parse-imp-opts (cddr f) tname (at mrec 0) nil (map) nil)))
+           (ks (if (or (null opts) (not (null (at opts 0))))
+                 nil
+                 (map-keys (if (at opts 2) (at opts 1) (at mrec 0))))))
+      (xae-mod-import-binds (cdr body) modmap uses mname (xae-mod-scope-binds ks (map) uses tname mname acc)))))
+
+;; Every unqualified name the `(module ...)` bodies of `forms` bind and call, merged into one map
+;; `name -> "<what> in module <m>"` for the trait-method capture checks.
+(def xae-mod-scope-binds-all (forms (modmap (map str vec)) (acc xae-str-map)) -> xae-str-map
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (mname (if (and (equal (xae-top-head f) "module") (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
+                    (string-downcase (str (cadr f)))
+                    nil))
+           (mrec (if (null mname) nil (get modmap mname)))
+           (body (if (null mrec) nil (cddr f)))
+           (uses (if (null mrec) (map) (xae-mod-body-uses body (map)))))
+      (xae-mod-scope-binds-all (cdr forms) modmap
+        (if (null mrec)
+          acc
+          (xae-mod-import-binds body modmap uses mname
+            (xae-mod-scope-binds (map-keys (at mrec 1)) (xae-mod-own-trait-methods body (map)) uses nil mname acc)))))))
+
+;; First `(method . trait)` of the top-level traits of `forms` whose method name is a key of `binds`, or nil.
+(def xae-mod-trait-bind-hit (forms (binds xae-str-map)) -> any
+  (if (not (pairp forms))
+    nil
+    (let* ((f (xae-unwrap-mod-top (car forms)))
+           (hit (if (and (equal (xae-top-head f) "trait") (pairp (cdr f)) (pairp (cadr f)) (symbolp (car (cadr f))))
+                  (xae-trait-macro-hit-ms (cddr f) (string-downcase (str (car (cadr f)))) binds)
+                  nil)))
+      (if (null hit) (xae-mod-trait-bind-hit (cdr forms) binds) hit))))
+
+;; A top-level trait's method may not be called in a module body under a name an unqualified binding of that body
+;; takes (a definition, a macro or an unqualified import), exactly as at the top level (the compiler's
+;; `xa-mod-chk-scope-traits`): the binding would silently capture the call.
+(def xae-mod-chk-scope-traits (forms (modmap (map str vec))) -> bool
+  (if (fx= (len modmap) 0) t (xae-mod-chk-scope-binds forms (xae-mod-scope-binds-all forms modmap (map)))))
+
+;; Rejects any top-level trait of `forms`, written or emitted by a macro wave, whose method name a module-scope
+;; binding of `binds` takes and calls.
+(def xae-mod-chk-scope-binds (forms (binds xae-str-map)) -> bool
+  (if (fx= (len binds) 0)
+    t
+    (let ((hit (xae-mod-trait-bind-hit forms binds)))
+      (if (null hit)
+        t
+        (xae-raise (cat "Trait error: method " (car hit) " of trait " (cdr hit)
+                        " collides with " (get binds (car hit))))))))
+;; Strips the `(__xa_mod_priv_meta '((name . owner) ...))` record a cached whole-program expansion or a cross-unit
+;; `.xme` body carries, returning `(forms . privmap)` so eval enforces the same module privacy the compiler does on
+;; that text; a record of any other shape contributes nothing.
+(def xae-take-privmeta (forms0) -> any
+  (if (not (xae-has-privmeta-p forms0)) (cons forms0 (map)) (xae-take-privmeta-loop forms0 (map) nil)))
+
+;; Whether `forms` carry a top-level privacy record.
+(def xae-has-privmeta-p (forms) -> bool
+  (cond
+    ((not (pairp forms)) nil)
+    ((equal (xae-top-head (car forms)) "__xa_mod_priv_meta") t)
+    (t (xae-has-privmeta-p (cdr forms)))))
+
+;; Accumulating half of `xae-take-privmeta`.
+(def xae-take-privmeta-loop (forms (pm xae-str-map) (acc (list any))) -> any
+  (if (not (pairp forms))
+    (cons (reverse acc) pm)
+    (let ((f (car forms)))
+      (if (equal (xae-top-head f) "__xa_mod_priv_meta")
+        (xae-take-privmeta-loop (cdr forms) (xae-priv-from-src (nth 1 f) pm) acc)
+        (xae-take-privmeta-loop (cdr forms) pm (cons f acc))))))
+
+;; Rebuilds a privacy map from the `((name . owner) ...)` alist a printed record carries.
+(def xae-priv-from-src (x (pm xae-str-map)) -> xae-str-map
+  (xae-priv-put-alist (if (and (equal (xae-top-head x) "quote") (pairp (cdr x))) (nth 1 x) x) pm))
+
+;; Accumulating half of `xae-priv-from-src`.
+(def xae-priv-put-alist (al (pm xae-str-map)) -> xae-str-map
+  (if (not (pairp al))
+    pm
+    (xae-priv-put-alist (cdr al)
+      (let ((e (car al)))
+        (if (and (pairp e) (stringp (car e)) (stringp (cdr e))) (put pm (car e) (cdr e)) pm)))))
+
+;; Merges the privacy entries of `src` into `dst`.
+(def xae-merge-privmap ((src xae-str-map) (dst xae-str-map)) -> xae-str-map
+  (xae-merge-privmap-keys (map-keys src) src dst))
+
+;; Accumulating half of `xae-merge-privmap`.
+(def xae-merge-privmap-keys ((ks xae-str-list) (src xae-str-map) (dst xae-str-map)) -> xae-str-map
+  (if (null ks) dst (xae-merge-privmap-keys (cdr ks) src (put dst (car ks) (get src (car ks))))))

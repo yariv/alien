@@ -26,15 +26,18 @@
     (print-err "       [--emit-swift-package <dir> [--swift-module <Name>]]")
     2))
 
-;; Accept one to three nonempty ASCII decimal components before embedding versions in Swift.
-(def- minos-loop ((version str) (i i64) (dots i64) (digit-seen bool)) -> bool
-  (if (fx= i (len version))
-    digit-seen
-    (let ((c (byte version i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (minos-loop version (fx+ i 1) dots t))
-        ((and (fx= c 46) digit-seen (fx< dots 2)) (minos-loop version (fx+ i 1) (fx+ dots 1) nil))
-        (t nil)))))
+;; Accept major.minor[.patch] with ASCII decimal components in the LC_BUILD_VERSION ranges the alien CLI enforces
+;; (major <= 65535, minor and patch <= 255), so a bad version fails before any slice is compiled.
+(def- minos-ok-p ((version str)) -> bool
+  (let ((parts (s/split-char version ".")))
+    (and (pairp (cdr parts)) (or (null (cddr parts)) (null (cdr (cddr parts))))
+         (minos-part-ok-p (car parts) 65535) (minos-part-ok-p (cadr parts) 255)
+         (or (null (cddr parts)) (minos-part-ok-p (car (cddr parts)) 255)))))
+
+;; Check one version component: nonempty ASCII digits whose value is at most `maxv`.
+(def- minos-part-ok-p ((part str) (maxv i64)) -> bool
+  (let ((v (if (fx> (len part) 0) (s/parse-uint part) nil)))
+    (and (not (null v)) (<= v maxv))))
 
 ;; Parse argv into an options map, or return (err . message) on invalid options.
 (def parse-args (args opts)
@@ -52,8 +55,8 @@
                    (equal k "emit-swift-package") (equal k "swift-module")))
           (cons 'err (cat "unknown option: " (car args))))
          ((or (null (cdr args)) (s/starts-with (cadr args) "--")) (cons 'err (cat "missing value for " (car args))))
-         ((and (or (equal k "minos-macos") (equal k "minos-ios")) (not (minos-loop (cadr args) 0 0 nil)))
-          (cons 'err (cat (car args) " must be a version: major[.minor[.patch]] (ASCII digits only)")))
+         ((and (or (equal k "minos-macos") (equal k "minos-ios")) (not (minos-ok-p (cadr args))))
+          (cons 'err (cat (car args) " must be a version: major.minor[.patch] (ASCII digits only)")))
          (t (parse-args (cdr (cdr args)) (put opts k (cadr args)))))))
     (t (cons 'err (cat "unexpected argument: " (car args))))))
 
@@ -117,9 +120,36 @@
 (def file-sha256 (p) (!fs-ro !try)
   (if (sh/file-p p) (s/bytes-to-hex (sha256 (read-file p))) ""))
 
-;; Return path p relative to root when it is under root, else p unchanged.
+;; Return path p relative to root: the part under root when p lies inside it, or a `../` path when both are absolute
+;; (a package directory outside --out keeps the plan portable for a Linux dry-run to macOS handoff), else p unchanged.
 (def rel-to (root p)
-  (if (s/starts-with p (cat root "/")) (sub p (fx+ (len root) 1) (len p)) p))
+  (cond
+    ((s/starts-with p (cat root "/")) (sub p (fx+ (len root) 1) (len p)))
+    ((and (s/starts-with root "/") (s/starts-with p "/")) (up-path (path-segs root) (path-segs p)))
+    (t p)))
+
+;; Nonempty `/`-separated segments of a path.
+(def path-segs (p)
+  (seg-filter (s/split-char p "/") nil))
+
+;; Drop the empty strings of xs.
+(def seg-filter (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car xs) "") (seg-filter (cdr xs) acc))
+    (t (seg-filter (cdr xs) (cons (car xs) acc)))))
+
+;; Step out of the root segments rs not shared with the target segments ps with `..`, then down into the rest of ps;
+;; a target equal to the root is the root itself.
+(def up-path (rs ps)
+  (cond
+    ((and (pairp rs) (pairp ps) (equal (car rs) (car ps))) (up-path (cdr rs) (cdr ps)))
+    ((and (null rs) (null ps)) ".")
+    (t (string-join (append (dot-dots rs nil) ps) "/"))))
+
+;; One `..` per segment of rs.
+(def dot-dots (rs acc)
+  (if (null rs) acc (dot-dots (cdr rs) (cons ".." acc))))
 
 ;; Render a JSON string literal.
 (def js (x)
@@ -318,17 +348,27 @@
                     (progn (print (cat "[OK] " xcf)) 0)
                     (progn (print-err (cat "error: xcodebuild failed: " (s/trim (cat (at r 1) (at r 2))))) 1))))))))))))
 
-;; Explain invalid package options, including binary names reserved by Swift or generated targets.
+;; Swift, XCTest and the common Apple SDK modules a generated target or the binary target may not shadow, compared
+;; case-insensitively as on a default (case-insensitive) APFS volume.
+(def- swift-reserved-p ((low str)) -> bool
+  (or (equal low "_") (equal low "swift") (equal low "swiftui") (equal low "xctest") (equal low "foundation")
+      (equal low "corefoundation") (equal low "darwin") (equal low "dispatch") (equal low "objectivec")
+      (equal low "os") (equal low "uikit") (equal low "appkit") (equal low "combine") (equal low "coregraphics")
+      (equal low "security") (equal low "network")))
+
+;; Explain invalid package options, including binary names reserved by Swift or Apple SDKs and names that collide
+;; case-insensitively with the generated wrapper and test targets.
 (def- swift-option-error ((opts (map str any))) -> (? str)
   (let* ((pkg (get opts "emit-swift-package"))
          (name (get opts "name"))
-         (module-name (get-or opts "swift-module" name)))
+         (module-name (get-or opts "swift-module" name))
+         (low (string-downcase name)))
     (cond
       ((null pkg) (if (has opts "swift-module") "--swift-module requires --emit-swift-package <dir>" nil))
       ((fx= (len pkg) 0) "--emit-swift-package requires a nonempty directory path")
       ((not (ident-p module-name)) "--swift-module must be a Swift module identifier")
-      ((or (equal name "_") (equal name "Swift") (equal name "XCTest")
-           (equal name (cat module-name "Swift")) (equal name (cat module-name "SwiftTests")))
+      ((or (swift-reserved-p low)
+           (equal low (string-downcase (cat module-name "Swift"))) (equal low (string-downcase (cat module-name "SwiftTests"))))
        (cat "--name " name " collides with a reserved Swift package name"))
       (t nil))))
 
