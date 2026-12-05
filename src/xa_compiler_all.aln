@@ -225710,7 +225710,7 @@ WE U2 ^ !WE0 xA8w
         (quad-data 0)
         (label "acr_use_fsgsbase")
         (quad-data 0)
-        ;; Page size rt_acr_tc_drop_cold_pages rounds inward to (rt_acr_probe_pagesz; 0 = unknown, drop nothing).
+        ;; Kernel page size every ACR page drop and page move rounds to (rt_acr_probe_pagesz; 0 = unknown, none).
         (label "acr_tc_pgsz")
         (quad-data 0)
         (label "acr_pool_cap")
@@ -229117,15 +229117,25 @@ WE U2 ^ !WE0 xA8w
           (sys-void close afd)
           (ret use_fsgs))))
 
-    ;; Page size for rt_acr_tc_drop_cold_pages: 4096 on x86-64, 16384 on Apple Silicon, and on Linux / Android AArch64
-    ;; (4, 16 or 64 KiB kernels) AT_PAGESZ (6) from /proc/self/auxv. An unreadable auxv yields 65536, since whole aligned
-    ;; 64 KiB blocks are whole pages at every AArch64 Linux page size; any other AT_PAGESZ yields 0 (drop nothing).
+    ;; Page size for every ACR page drop and page move (acr_tc_pgsz): 16384 on Apple Silicon, 4096 on x86-64 Linux, and
+    ;; AT_PAGESZ (rt_acr_auxv_pagesz) on Linux AArch64 (4, 16 or 64 KiB kernels) and on Android, whose x86-64 kernels
+    ;; may emulate 16 KiB pages.
     (routine "rt_acr_probe_pagesz" () -> (i64)
       (attrs noguard)
       (impl
         (apple (ret 16384))
+        (android (tailcall "rt_acr_auxv_pagesz"))
         (portable
           (if (== (arch-id) 0) (ret 4096))
+          (tailcall "rt_acr_auxv_pagesz"))))
+
+    ;; AT_PAGESZ (6) from /proc/self/auxv when it is 4, 16 or 64 KiB, any other value 0 (drop and move nothing). An
+    ;; unreadable auxv yields 65536, since whole aligned 64 KiB blocks are whole pages at each of those sizes.
+    (routine "rt_acr_auxv_pagesz" () -> (i64)
+      (attrs noguard)
+      (impl
+        (apple (ret 0))
+        (portable
           (let ((afd i64 (sys openat -100 (val->i64 (data "acr_d_auxv_path")) 524288 0)))
             (if (< afd 0) (ret 65536))
             ;; The whole auxv (about 25 16-byte entries) fits in 1024 bytes.
@@ -230426,12 +230436,15 @@ WE U2 ^ !WE0 xA8w
             (if (== tok 0) (ret 0))
             ;; MREMAP_MAYMOVE | MREMAP_DONTUNMAP without MREMAP_FIXED never discards an existing mapping. AArch64 copies
             ;; instead: qemu-user marks a DONTUNMAP source range free (or re-reserves it), so a later guest mmap could
-            ;; land inside this heap. Adoption still moves the pages on both targets.
+            ;; land inside this heap. Adoption still moves the pages on both targets. The lanes are 4 KiB-granular, so
+            ;; they move only on a 4 KiB page kernel (acr_tc_pgsz; x86-64 Android may emulate 16 KiB pages, and mremap
+            ;; would round len up and carry the tail bytes and the next heap object along).
             (let ((pg i64 -1))
               (impl
                 (x86-64
-                  (if (!= (call "rt_acr_mv_pin_ok" pinned) 0)
-                    (set! pg (call "rt_acr_sys_mremap" a len len 5 0))))
+                  (if (== (load-acq i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0) 4096)
+                    (if (!= (call "rt_acr_mv_pin_ok" pinned) 0)
+                      (set! pg (call "rt_acr_sys_mremap" a len len 5 0)))))
                 (portable (set! pg -1)))
               (if (or (<= pg 0) (u> pg -4096) (!= (and pg 4095) 0))
                 (progn
@@ -230585,10 +230598,16 @@ WE U2 ^ !WE0 xA8w
                  (tail i64 (- (+ p sz) (+ q2 totb))))
             (if (!= gap 0) (store i64 (i64->ptr p) 0 (or (shl gap 8) 16)))
             (if (!= tail 0) (store i64 (i64->ptr (+ q2 totb)) 0 (or (shl tail 8) 16)))
-            ;; A retained ring old generation (old-alt bit 0) keeps split VMAs for good, so it draws on the pin budget.
-            (let ((rc i64 (if (== (call "rt_acr_mv_pin_ok" (and (tc-load old-alt-start) 1)) 0)
-                            -22
-                            (call "rt_acr_sys_mremap" pg len len 3 dst))))
+            ;; A move needs dst and len in whole kernel pages (acr_tc_pgsz; 0 = unknown, copy): mremap rounds len up, so
+            ;; with pages larger than the lane granularity (64 KiB AArch64, 16 KiB x86-64 Android) it would map the token's
+            ;; zero tail over the tail filler at q2+totb. A retained ring old generation (old-alt bit 0) keeps split VMAs
+            ;; for good, so it draws on the pin budget.
+            (let* ((psz i64 (load-acq i64 (i64->ptr (sym-addr "acr_tc_pgsz")) 0))
+                   (rc i64 (if (or (== psz 0) (!= (and (or dst len) (- psz 1)) 0))
+                             -22
+                             (if (== (call "rt_acr_mv_pin_ok" (and (tc-load old-alt-start) 1)) 0)
+                               -22
+                               (call "rt_acr_sys_mremap" pg len len 3 dst)))))
               (if (== rc dst)
                 (store i64 (i64->ptr m) 24 0)
                 (progn
@@ -231032,6 +231051,7 @@ WE U2 ^ !WE0 xA8w
       (list "rt_acr_wake_from_io" (list "i64") nil)
       (list "rt_acr_probe_fsgsbase" nil (list "i64"))
       (list "rt_acr_probe_pagesz" nil (list "i64"))
+      (list "rt_acr_auxv_pagesz" nil (list "i64"))
       (list "rt_acr_ensure_sched" nil nil)
       (list "rt_acr_reclaim_heap_keep_rb" (list "i64") nil)
       (list "rt_acr_actor_catch" (list "val") nil)
