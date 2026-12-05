@@ -86,34 +86,84 @@ static inline void rt_cpu_relax(void) {
 }
 
 /* Scoped thread-local SIGBUS guard for mmap-backed table accesses.
- * Installed once via pthread_once; when armed on a faulting thread, recovers
- * cleanly via siglongjmp so external truncation or ENOSPC returns ERR_IO
- * without terminating the daemon. Unarmed faults re-raise the prior handler. */
+ * Installed lazily by rt_sigbus_init with SA_SIGINFO | SA_ONSTACK; when armed on the faulting
+ * thread it recovers via siglongjmp, so external truncation or ENOSPC returns ERR_IO without
+ * terminating the process. An unarmed fault is chained to the handler that was installed before
+ * ours, with the kernel's own siginfo_t and ucontext_t, and ours stays installed for later guarded
+ * accesses. rt_sigbus_uninstall (the in-process library's destroy) restores that previous handler
+ * while ours is still the current one, so no dangling handler survives a dlclose. */
 static _Thread_local sigjmp_buf g_rt_sigbus_jmp;
 static _Thread_local volatile sig_atomic_t g_rt_sigbus_armed = 0;
 static struct sigaction g_rt_sigbus_prev;
-static pthread_once_t g_rt_sigbus_once = PTHREAD_ONCE_INIT;
+static _Atomic bool g_rt_sigbus_installed = false;
+static pthread_mutex_t g_rt_sigbus_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void rt_sigbus_handler(int sig) {
+static void rt_sigbus_handler(int sig, siginfo_t *info, void *uctx) {
     if (g_rt_sigbus_armed) {
         g_rt_sigbus_armed = 0;
         siglongjmp(g_rt_sigbus_jmp, 1);
     }
-    sigaction(sig, &g_rt_sigbus_prev, NULL);
-    raise(sig);
-}
-
-static void rt_sigbus_install_impl(void) {
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = rt_sigbus_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(SIGBUS, &sa, &g_rt_sigbus_prev);
+    const struct sigaction *prev = &g_rt_sigbus_prev;
+    void (*h)(int) = prev->sa_handler;
+    if (h != SIG_DFL && h != SIG_IGN) {
+        if (prev->sa_flags & SA_SIGINFO) {
+            prev->sa_sigaction(sig, info, uctx);
+        } else {
+            h(sig);
+        }
+        return;
+    }
+    bool sent = info == NULL || info->si_code <= 0; /* kill/raise/sigqueue, not a memory fault */
+    if (h == SIG_IGN && sent) return;
+    /* Default action (a hardware fault cannot be ignored): reinstate SIG_DFL, then a faulting access
+     * re-executes and dies with its real siginfo, and a sent signal is re-raised (it stays pending
+     * until this handler returns). */
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    (void)sigaction(sig, &dfl, NULL);
+    if (sent) (void)raise(sig);
 }
 
 static inline void rt_sigbus_init(void) {
-    pthread_once(&g_rt_sigbus_once, rt_sigbus_install_impl);
+    if (atomic_load_explicit(&g_rt_sigbus_installed, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_rt_sigbus_mu);
+    if (!atomic_load_explicit(&g_rt_sigbus_installed, memory_order_relaxed)) {
+        /* Publish the handler being replaced before ours can run, then record what sigaction
+         * actually replaced (another thread may have changed it in between). */
+        struct sigaction cur;
+        if (sigaction(SIGBUS, NULL, &cur) == 0) g_rt_sigbus_prev = cur;
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_sigaction = rt_sigbus_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        if (sigaction(SIGBUS, &sa, &cur) == 0) {
+            g_rt_sigbus_prev = cur;
+            atomic_store_explicit(&g_rt_sigbus_installed, true, memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&g_rt_sigbus_mu);
+}
+
+/* Restores the handler rt_sigbus_init replaced when ours is still the current one. Returns false
+ * when ours stays installed because a later handler replaced it (that handler may chain to ours,
+ * so our code must stay mapped). Callers must have quiesced every guarded access. */
+static inline bool rt_sigbus_uninstall(void) {
+    bool removed = true;
+    pthread_mutex_lock(&g_rt_sigbus_mu);
+    if (atomic_load_explicit(&g_rt_sigbus_installed, memory_order_relaxed)) {
+        struct sigaction cur;
+        if (sigaction(SIGBUS, NULL, &cur) == 0 && (cur.sa_flags & SA_SIGINFO) &&
+            cur.sa_sigaction == rt_sigbus_handler && sigaction(SIGBUS, &g_rt_sigbus_prev, NULL) == 0) {
+            atomic_store_explicit(&g_rt_sigbus_installed, false, memory_order_release);
+        } else {
+            removed = false;
+        }
+    }
+    pthread_mutex_unlock(&g_rt_sigbus_mu);
+    return removed;
 }
 
 /* Strict C11 7.13.1.1p4 compliant SIGBUS guard: sigsetjmp() is tested directly
@@ -257,6 +307,8 @@ typedef struct {
     /* Optional: relaxed-mode cuMemAlloc during capture, and VRAM accounting for INFO */
     CUresult (*cuThreadExchangeStreamCaptureMode)(CUstreamCaptureMode *);
     CUresult (*cuMemGetInfo_v2)(size_t *, size_t *);
+    /* Optional: lets the in-process library restore a caller thread's own context after a call. */
+    CUresult (*cuCtxGetCurrent)(CUcontext *);
     /* Reusable per-session batch timing events */
     CUevent ev_start;
     CUevent ev_stop;
@@ -502,6 +554,9 @@ typedef struct {
     int64_t head_dim;
 } KvPoolMeta;
 
+/* Lifetime record of a slot buffer exported zero-copy as DLPack (alien_ml_rt.c). */
+struct RtDlPin;
+
 typedef struct {
     bool in_use;
     int next_free;    /* recycled slot link, valid only when !in_use */
@@ -521,6 +576,9 @@ typedef struct {
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
+    /* Non-NULL once the buffer was exported as DLPack: while its dlpack_exports count is non-zero,
+     * rt_free_slot_idx detaches the buffer instead of recycling it. NULL whenever the slot is free. */
+    struct RtDlPin *dl_pin;
 } RtSlot;
 
 typedef struct {
@@ -667,6 +725,12 @@ typedef struct {
     uint64_t arena_slot_reuses;
     size_t arena_total_bytes;
     /* CR1-W3 end */
+    /* In-process library session (libalien_ml_rt.so): handle_line refuses every SHM_* verb, since the
+     * SHM capture fields point at the caller's response buffer rather than a ring. */
+    bool is_inproc;
+    /* CUDA buffers of freed slots that DLPack exports still reference, released through the normal
+     * device free path once their last export is gone (alien_ml_rt.c). */
+    struct RtDlPin *dl_zombies;
 } RtState;
 
 static inline size_t rt_dtype_size(RtDtype dt) {

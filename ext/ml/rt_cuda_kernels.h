@@ -142,6 +142,7 @@ static bool rt_cuda_init(RtState *st, bool require_cuda, int device_id,
     rt_cuda_load_opt_sym(h, "cuGraphDestroy", &cu.cuGraphDestroy);
     rt_cuda_load_opt_sym(h, "cuThreadExchangeStreamCaptureMode", &cu.cuThreadExchangeStreamCaptureMode);
     rt_cuda_load_opt_sym(h, "cuMemGetInfo_v2", &cu.cuMemGetInfo_v2);
+    rt_cuda_load_opt_sym(h, "cuCtxGetCurrent", &cu.cuCtxGetCurrent);
 
     if (!ok) {
         dlclose(h);
