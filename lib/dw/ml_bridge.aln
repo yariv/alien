@@ -66,31 +66,27 @@
              ((out1 !f32-vec) (export-row-cols (c/dwchunk-cols ch) feat-idxs r base 0 dim out)))
         (export-chunk-rows ch feat-idxs dim (fx+ r 1) nr row-off out1))))
 
-  ;; Export all chunks [ci..nc) of stripe si, rolling over directly to stripe si+1 (zero pair alloc!).
-  (def- export-stripe-chunks ((sts (pvec c/DwStripe)) (si i64) (ns i64)
-                              (chs (pvec c/DwChunk)) (ci i64) (nc i64)
-                              (feat-idxs (pvec i64)) (dim i64) (row-off i64) (out !f32-vec)) -> f32-vec
-    (if (fx>= ci nc)
-      (export-all-stripes sts feat-idxs dim (fx+ si 1) ns row-off out)
-      (let* ((ch (pvec-ref chs ci))
-             (nr (c/dwchunk-rows ch))
-             ((out1 !f32-vec) (export-chunk-rows ch feat-idxs dim 0 nr row-off out)))
-        (export-stripe-chunks sts si ns chs (fx+ ci 1) nc feat-idxs dim (fx+ row-off nr) out1))))
-
-  ;; Export across all stripes [si..ns).
-  (def- export-all-stripes ((sts (pvec c/DwStripe)) (feat-idxs (pvec i64)) (dim i64)
-                            (si i64) (ns i64) (row-off i64) (out !f32-vec)) -> f32-vec
-    (if (fx>= si ns)
-      out
-      (let ((chs (c/dwstripe-chunks (pvec-ref sts si))))
-        (export-stripe-chunks sts si ns chs 0 (pvec-len chs) feat-idxs dim row-off out))))
+  ;; Export all chunks across all stripes [si..ns) in a single self-tail loop (O(1) stack on Wasm32 --wasm-no-tail-call).
+  (def- export-all-stripes ((sts (pvec c/DwStripe)) (si i64) (ns i64)
+                            (chs (pvec c/DwChunk)) (ci i64) (nc i64)
+                            (feat-idxs (pvec i64)) (dim i64) (row-off i64) (out !f32-vec)) -> f32-vec
+    (cond
+      ((fx< ci nc)
+       (let* ((ch (pvec-ref chs ci))
+              (nr (c/dwchunk-rows ch))
+              ((out1 !f32-vec) (export-chunk-rows ch feat-idxs dim 0 nr row-off out)))
+         (export-all-stripes sts si ns chs (fx+ ci 1) nc feat-idxs dim (fx+ row-off nr) out1)))
+      ((fx>= si ns) out)
+      (t
+       (let ((chs1 (c/dwstripe-chunks (pvec-ref sts si))))
+         (export-all-stripes sts (fx+ si 1) ns chs1 0 (pvec-len chs1) feat-idxs dim row-off out)))))
 
   ;; Explicit 1-copy export of numeric columns feat-idxs into a flat contiguous [N, D] f32 DwMlTensor.
   (def dw-table-export-f32-matrix ((tbl c/DwTable) (feat-idxs (pvec i64))) -> DwMlTensor
     (let* ((n (c/dwtable-total-rows tbl))
            (d (pvec-len feat-idxs))
            (sts (c/dwtable-stripes tbl))
-           (flat (export-all-stripes sts feat-idxs d 0 (pvec-len sts) 0 (f32-vec-make (fx* n d) 0.0))))
+           (flat (export-all-stripes sts 0 (pvec-len sts) (pvec-empty) 0 0 feat-idxs d 0 (f32-vec-make (fx* n d) 0.0))))
       (make-dwmltensor n d flat)))
 
   ;; Compute inner product between query q[0..dim) and flat embedding vec[base..base+dim).
